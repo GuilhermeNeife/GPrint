@@ -3895,6 +3895,26 @@ def ajustar_para_media_box(rect, largura, altura):
     x1 = max(x0 + 1, min(rect.x1, largura))
     y1 = max(y0 + 1, min(rect.y1, altura))
     return fitz.Rect(x0, y0, x1, y1)
+
+
+def inserir_identificacao_miolo(pagina, caixa, texto, rotacao=0):
+    """Usa 5 pt sempre que a identificação couber na caixa original."""
+    if not texto or caixa.is_empty:
+        return
+
+    estilo = dict(fontname="helv", align=fitz.TEXT_ALIGN_CENTER, rotate=rotacao)
+    if pagina.insert_textbox(caixa, texto, fontsize=5, **estilo) >= 0:
+        return
+
+    largura_texto = fitz.Font("helv").text_length(texto, fontsize=1)
+    # Folga para o arredondamento do cálculo de largura no PyMuPDF.
+    if largura_texto > 0:
+        tamanho_fonte = min(5, (caixa.width * 0.999) / largura_texto)
+        if pagina.insert_textbox(caixa, texto, fontsize=tamanho_fonte, **estilo) >= 0:
+            return
+    raise ValueError(f"A identificação do miolo não cabe na página {pagina.number + 1}.")
+
+
 def corta_empilha_rotacionado(input_path, output_path, output_width, output_height,sangria_mm=3, add_marcas=True,texto_offset_normal_mm=0.5, texto_offset_180_mm=0.5,comprimir_entrada=False):
 
     # Se solicitado, comprime o PDF de entrada num arquivo temporário
@@ -3976,7 +3996,6 @@ def corta_empilha_rotacionado(input_path, output_path, output_width, output_heig
     # Função de identificação (mantida)
     # =========================================================================
     def _adicionar_identificacao(nova_page, texto_esq, texto_dir, destino_esq, destino_dir, rot_esq, rot_dir):
-        font_size = 5
         altura_texto = 4 * MM
         margem_min = 0.5 * MM
 
@@ -3988,8 +4007,7 @@ def corta_empilha_rotacionado(input_path, output_path, output_width, output_heig
                     y1 = nova_page.rect.height - margem_min
                     y0 = y1 - altura_texto
                 rect = fitz.Rect(destino_esq.x0, y0, destino_esq.x1, y1)
-                nova_page.insert_textbox(rect, texto_esq, fontsize=font_size, fontname="helv",
-                                         align=fitz.TEXT_ALIGN_CENTER, rotate=180)
+                inserir_identificacao_miolo(nova_page, rect, texto_esq, rotacao=180)
             else:
                 y1 = destino_esq.y0 - offset_normal_pt
                 y0 = y1 - altura_texto
@@ -3997,8 +4015,7 @@ def corta_empilha_rotacionado(input_path, output_path, output_width, output_heig
                     y0 = margem_min
                     y1 = y0 + altura_texto
                 rect = fitz.Rect(destino_esq.x0, y0, destino_esq.x1, y1)
-                nova_page.insert_textbox(rect, texto_esq, fontsize=font_size, fontname="helv",
-                                         align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+                inserir_identificacao_miolo(nova_page, rect, texto_esq)
 
         if texto_dir:
             if rot_dir == 180:
@@ -4008,8 +4025,7 @@ def corta_empilha_rotacionado(input_path, output_path, output_width, output_heig
                     y1 = nova_page.rect.height - margem_min
                     y0 = y1 - altura_texto
                 rect = fitz.Rect(destino_dir.x0, y0, destino_dir.x1, y1)
-                nova_page.insert_textbox(rect, texto_dir, fontsize=font_size, fontname="helv",
-                                         align=fitz.TEXT_ALIGN_CENTER, rotate=180)
+                inserir_identificacao_miolo(nova_page, rect, texto_dir, rotacao=180)
             else:
                 y1 = destino_dir.y0 - offset_normal_pt
                 y0 = y1 - altura_texto
@@ -4017,8 +4033,7 @@ def corta_empilha_rotacionado(input_path, output_path, output_width, output_heig
                     y0 = margem_min
                     y1 = y0 + altura_texto
                 rect = fitz.Rect(destino_dir.x0, y0, destino_dir.x1, y1)
-                nova_page.insert_textbox(rect, texto_dir, fontsize=font_size, fontname="helv",
-                                         align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+                inserir_identificacao_miolo(nova_page, rect, texto_dir)
 
     # =========================================================================
     # Função que monta UMA face
@@ -4289,7 +4304,6 @@ def um_na_folha(input_path, output_path, output_width, output_height,
     def _identificar(nova_page, texto, destino):
         if not texto:
             return
-        font_size = 5
         altura_texto = 4 * MM
         margem_min = 0.5 * MM
 
@@ -4300,8 +4314,7 @@ def um_na_folha(input_path, output_path, output_width, output_height,
             y1 = y0 + altura_texto
 
         rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
-        nova_page.insert_textbox(rect, texto, fontsize=font_size, fontname="helv",
-                                 align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+        inserir_identificacao_miolo(nova_page, rect, texto)
     # ---------------------------------------------------
 
     for page in doc:
@@ -4402,7 +4415,6 @@ def um_na_folha_atexco(input_path, output_path, output_width, output_height,
     def _identificar(nova_page, texto, destino):
         if not texto:
             return
-        font_size = 5
         altura_texto = 4 * MM
         margem_min = 0.5 * MM
 
@@ -4413,8 +4425,7 @@ def um_na_folha_atexco(input_path, output_path, output_width, output_height,
             y1 = y0 + altura_texto
 
         rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
-        nova_page.insert_textbox(rect, texto, fontsize=font_size, fontname="helv",
-                                 align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+        inserir_identificacao_miolo(nova_page, rect, texto)
 
     for page in doc:
         trim_original = obter_area_corte_segura(page, w_ref, h_ref)
@@ -4499,7 +4510,6 @@ def dois_na_folha(input_path, output_path, output_width, output_height,
     def _identificar(nova_page, texto, destino):
         if not texto:
             return
-        font_size = 5
         altura_texto = 4 * MM
         margem_min = 0.5 * MM
 
@@ -4510,8 +4520,7 @@ def dois_na_folha(input_path, output_path, output_width, output_height,
             y1 = y0 + altura_texto
 
         rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
-        nova_page.insert_textbox(rect, texto, fontsize=font_size, fontname="helv",
-                                 align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+        inserir_identificacao_miolo(nova_page, rect, texto)
     # ------------------------------------------
 
     for page in doc:
@@ -4667,7 +4676,6 @@ def Corta_empilha(input_path, output_path, output_width, output_height,
     def _identificar(nova_page, texto, destino, rot):
         if not texto:
             return
-        font_size = 5
         altura_texto = 4 * MM
         margem_min = 0.5 * MM
 
@@ -4678,9 +4686,7 @@ def Corta_empilha(input_path, output_path, output_width, output_height,
                 y1 = nova_page.rect.height - margem_min
                 y0 = y1 - altura_texto
             rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
-            nova_page.insert_textbox(rect, texto, fontsize=font_size,
-                                     fontname="helv",
-                                     align=fitz.TEXT_ALIGN_CENTER, rotate=180)
+            inserir_identificacao_miolo(nova_page, rect, texto, rotacao=180)
         else:
             y1 = destino.y0 - offset_normal_pt
             y0 = y1 - altura_texto
@@ -4688,9 +4694,7 @@ def Corta_empilha(input_path, output_path, output_width, output_height,
                 y0 = margem_min
                 y1 = y0 + altura_texto
             rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
-            nova_page.insert_textbox(rect, texto, fontsize=font_size,
-                                     fontname="helv",
-                                     align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+            inserir_identificacao_miolo(nova_page, rect, texto)
     # ----------------------------------------
 
     # ---------- FUNÇÃO AUXILIAR (uma face da folha) ----------
@@ -4873,7 +4877,6 @@ def grampo(input_path, output_path, output_width, output_height,
     def _identificar(nova_page, texto, destino):
         if not texto:
             return
-        font_size = 5
         altura_texto = 4 * MM
         margem_min = 0.5 * MM
 
@@ -4884,8 +4887,7 @@ def grampo(input_path, output_path, output_width, output_height,
             y1 = y0 + altura_texto
 
         rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
-        nova_page.insert_textbox(rect, texto, fontsize=font_size, fontname="helv",
-                                 align=fitz.TEXT_ALIGN_CENTER, rotate=0)
+        inserir_identificacao_miolo(nova_page, rect, texto)
     # -------------------------------------------------------------------
 
     for i in range(num_folhas):
@@ -5450,10 +5452,9 @@ class Application:
         montados = 0
         enviados = 0
         try:
-            for numero_txt, txt in enumerate(arquivos, start=1):
+            for txt in arquivos:
                 try:
                     for linha in ler_arquivo_txt(txt, propagar_erro=True):
-                        linha["TXT_NUMERO"] = numero_txt
                         restantes[(txt, linha['LINHA'])] = linha
                 except (OSError, UnicodeError) as erro:
                     falhas_txt.append(f"{txt}: {erro}")
@@ -5480,8 +5481,7 @@ class Application:
                         shutil.copy2(origem, entrada)
                         marcado = adicionar_marca_dagua(
                             entrada, linha['LAMINAÇÃO'], linha['CODIGOACAB'], linha['IDENTIFIC'],
-                            formato, propagar_erro=True,
-                            origem_txt=f"TXT{linha['TXT_NUMERO']:02d}_L{linha['LINHA']}")
+                            formato, propagar_erro=True)
                         if not marcado:
                             raise RuntimeError("A marca d’água não gerou um PDF.")
                         grupo = grupos.setdefault((chave[0], linha['IDENTIFIC'], fila), [])
@@ -5938,7 +5938,7 @@ def referencia_capa(pagina):
 
 def adicionar_marca_dagua(
     pdf_path, laminacao, codigoacab, identific, filacolor, *,
-    propagar_erro=False, origem_txt="", texto_refazer=None, caminho_saida=None,
+    propagar_erro=False, texto_refazer=None, caminho_saida=None,
 ):
     doc = novo_doc = None
     try:
@@ -5946,8 +5946,6 @@ def adicionar_marca_dagua(
         nome_arquivo = os.path.splitext(os.path.basename(pdf_path))[0]
 
         texto_marca = f"{nome_arquivo} - {identific}"
-        if origem_txt:
-            texto_marca = f"{origem_txt} - {texto_marca}"
 
         cor_marca = CONFIG['cor_fosco'] if laminacao.upper() == "FOSCO" else CONFIG['cor_brilho']
 
@@ -6841,6 +6839,7 @@ class RefazerTab(ttk.Frame):
         # O refazer antigo (preparar/salvar) permanece como modo padrão.
         # Envio marcado por padrao, mas operador pode desativar para apenas montar.
         self.enviar_refazer_var = tk.BooleanVar(value=True)
+        self.enviar_uma_copia_var = tk.BooleanVar(value=False)
         self.repositorio_refazer = GPrintRefazerRepositorio()
         self._consulta_operadores_em_andamento = False
         self._equipamentos_refazer = {}
@@ -7071,7 +7070,7 @@ class RefazerTab(ttk.Frame):
         """Reutiliza montagem, marcas e identificação da aba Miolo.
 
         A cópia de entrada mantém a identificação original mesmo após redução.
-        A quantidade escolhe o layout; o envio continua sendo um trabalho por PDF.
+        A quantidade escolhe o layout.
         """
         modo = self._modo_miolo_refazer(tipo, quantidade)
         montadores = {
@@ -7531,10 +7530,11 @@ class RefazerTab(ttk.Frame):
         # Só manda para a impressora quando o operador marcar esta opção.
         opcoes_envio = ttk.Frame(main_frame)
         opcoes_envio.grid(row=4, column=0, sticky='ew', padx=12, pady=(0, 5))
-        ttk.Checkbutton(opcoes_envio, text='Enviar os PDFs preparados às impressoras após o refazer',
+        ttk.Checkbutton(opcoes_envio, text='Enviar os PDFs preparados às impressoras',
                         variable=self.enviar_refazer_var, bootstyle='info-square-toggle').pack(side='left')
-        ttk.Label(opcoes_envio, text='(capas repetidas no PDF conforme a quantidade)',
-                  bootstyle=SECONDARY).pack(side='left', padx=12)
+        ttk.Checkbutton(opcoes_envio, text='Enviar apenas uma cópia (miolo)',
+                        variable=self.enviar_uma_copia_var, bootstyle='info-square-toggle').pack(
+                            side='left', padx=12)
 
         # ================= ANDAMENTO (PROGRESSBAR) =================
         progress_frame = ttk.LabelFrame(main_frame, text="⏳ Andamento", bootstyle=SUCCESS)
@@ -7689,14 +7689,18 @@ class RefazerTab(ttk.Frame):
         return self._fila_refazer.get(iid, {}).get('tipo', '')
 
     def _validar_destinos_refazer(self):
-        """Valida TODOS os destinos antes de modificar arquivos ou relatório."""
+        """Valida os destinos dos itens que serão enviados."""
         if not self.enviar_refazer_var.get():
             return {}
-        if not self._equipamentos_refazer:
-            raise ValueError('O cadastro de equipamentos está indisponível. Abra a aba novamente.')
+        uma_copia = self.enviar_uma_copia_var.get()
         plano = {}
         for iid in self.tree_edicao.get_children():
             linha = self.tree_edicao.item(iid, 'values')
+            quantidade = int(linha[2])
+            if quantidade == 0:
+                continue
+            if not self._equipamentos_refazer:
+                raise ValueError('O cadastro de equipamentos está indisponível. Abra a aba novamente.')
             tipo = self._tipo_linha_refazer(iid)
             if not tipo:
                 raise ValueError(f'Não foi possível identificar Capa/Miolo de {linha[0]}.')
@@ -7706,6 +7710,9 @@ class RefazerTab(ttk.Frame):
                     linha[4], linha[5], tipo)
             except ValueError as exc:
                 raise ValueError(f"{linha[0]}: {exc}") from exc
+            plano[iid]['envios'] = (
+                1 if tipo == 'CAPA' or uma_copia or quantidade > 10 else quantidade
+            )
         return plano
 
     @staticmethod
@@ -7770,44 +7777,60 @@ class RefazerTab(ttk.Frame):
                                f'Código de saída {resultado.returncode}').strip()
             return True, ''
         except subprocess.TimeoutExpired:
-            return False, 'Tempo de resposta esgotado'
+            raise
         except Exception as exc:
             return False, str(exc)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _enviar_resultados_refazer(self, trabalhos):
-        """Mantem a mesma chamada LPR; devolve resumo para UMA mensagem final."""
-        total = len(trabalhos)
+        """Envia em sequência e registra o resultado de todas as cópias de cada PDF."""
+        total = sum(destino['envios'] for _, destino, _ in trabalhos)
         self.progress['maximum'] = max(1, total)
         self.progress['value'] = 0
         enviados = 0
+        posicao = 0
         falhas = []
-        for idx, (arquivo, destino, registro_id) in enumerate(trabalhos, 1):
-            self.progress_label.configure(text=f'Enviando: {idx}/{total}')
-            self.update_idletasks()
-            if not os.path.isfile(arquivo):
-                ok, detalhe = False, 'PDF final nao encontrado para envio'
-            else:
-                # Rotina LPR existente preservada; nenhuma nova chamada por quantidade.
-                ok, detalhe = self._enviar_refazer_lpr(arquivo, destino)
-            if ok:
-                enviados += 1
-                logging.info('Refazer: trabalho aceito via LPR (%s / %s / %s)',
-                             os.path.basename(arquivo), destino['maquina']['nome'], destino['fila'])
-            else:
+        for arquivo, destino, registro_id in trabalhos:
+            quantidade = destino['envios']
+            aceitos = 0
+            erros = []
+            for copia in range(1, quantidade + 1):
+                self.progress_label.configure(text=f'Enviando: {posicao + copia}/{total}')
+                self.update_idletasks()
+                try:
+                    ok, detalhe = self._enviar_refazer_lpr(arquivo, destino)
+                except subprocess.TimeoutExpired:
+                    erros.append(f'cópia {copia}: tempo esgotado, aceite incerto')
+                    if copia < quantidade:
+                        erros.append(f'{quantidade - copia} cópia(s) restantes sem tentativa')
+                    break
+                if ok:
+                    aceitos += 1
+                    logging.info('Refazer: LPR aceitou cópia %d/%d (%s / %s / %s)',
+                                 copia, quantidade, os.path.basename(arquivo),
+                                 destino['maquina']['nome'], destino['fila'])
+                else:
+                    erros.append(f'cópia {copia}: {detalhe}')
+                self.progress['value'] = posicao + copia
+                if posicao + copia < total:
+                    time.sleep(1.5)
+            enviados += aceitos
+            erro = ''
+            if erros:
+                erro = f'{aceitos}/{quantidade} envios aceitos. ' + ' | '.join(erros)
                 falha = (f"{os.path.basename(arquivo)} ({destino['maquina']['nome']} / "
-                         f"{destino['fila']}): {detalhe}")
+                         f"{destino['fila']}): {erro}")
                 falhas.append(falha)
                 logging.error('Refazer - falha LPR: %s', falha)
             try:
                 self.repositorio_refazer.registrar(
-                    id=registro_id, envio_status='ENVIADO' if ok else 'FALHOU',
-                    erro='' if ok else detalhe)
+                    id=registro_id, envio_status='FALHOU' if erros else 'ENVIADO', erro=erro)
             except Exception:
                 logging.exception('Refazer: erro ao registrar retorno do LPR localmente')
                 falhas.append('Falha ao registrar o resultado no historico local.')
-            self.progress['value'] = idx
+            posicao += quantidade
+            self.progress['value'] = posicao
         return enviados, falhas
 
 
@@ -8068,6 +8091,9 @@ class RefazerTab(ttk.Frame):
         # Validação atômica: não aplica somente parte de um conjunto misto.
         if enviar:
             for item in iids:
+                quantidade = str(self.tree_edicao.item(item, 'values')[2])
+                if quantidade.isdecimal() and int(quantidade) == 0:
+                    continue
                 tipo = self._tipo_linha_refazer(item)
                 try:
                     gprint_validar_destino_refazer(
@@ -8255,10 +8281,10 @@ class RefazerTab(ttk.Frame):
         except ValueError as exc:
             messagebox.showwarning('GPrint - Refazer: destino de impressão', str(exc), parent=self)
             return
-        if plano_destinos:
+        total_envios = sum(destino['envios'] for destino in plano_destinos.values())
+        if total_envios:
             if not messagebox.askyesno('GPrint - Confirmar envio do Refazer',
-                    f'Serão preparados e enviados {len(plano_destinos)} arquivo(s), '
-                    'um trabalho LPR por PDF final.\n\n'
+                    f'Serão feitos {total_envios} envio(s) LPR para {len(plano_destinos)} PDF(s).\n\n'
                     'Confirme se máquina e fila estão corretas.\n'
                     'Cada PDF de capa terá a quantidade informada na sua linha.', parent=self):
                 return
@@ -8495,11 +8521,13 @@ class RefazerTab(ttk.Frame):
         self.status_var.set('Pronto para o próximo Refazer')
         if plano_destinos:
             resumo = (f'{processados} arquivo(s) preparados.\n'
-                      f'{enviados}/{len(arquivos_para_envio)} envio(s) aceitos pelo LPR.\n')
+                      f'{enviados}/{total_envios} envio(s) aceitos pelo LPR.\n')
             if falhas:
                 resumo += f'{len(falhas)} falha(s) no envio/registro.\n' + '\n'.join(falhas[:5])
         else:
-            resumo = f'{processados} arquivo(s) preparados.\nEnvio às impressoras desativado.'
+            resumo = f'{processados} arquivo(s) preparados.\n'
+            resumo += ('Nenhuma cópia solicitada para envio.' if self.enviar_refazer_var.get()
+                       else 'Envio às impressoras desativado.')
         if pendentes:
             resumo += (f'\n\nATENÇÃO: {pendentes} registro(s) permanecem no computador.'
                        '\nVerifique a rede da produção e informe o Guilherme.')
