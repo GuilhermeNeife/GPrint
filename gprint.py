@@ -42,17 +42,21 @@ import random
 import ctypes
 import ipaddress
 import hmac
+import hashlib
+import unicodedata
+from dataclasses import dataclass, replace
 from contextlib import closing, suppress
 from tkinter import simpledialog
 
 # ============================================================================
 # GPRINT - CONFIGURACAO CENTRAL DA PRODUCAO
-# Ajuste SOMENTE este diretorio para localizar ambos os bancos.
+# Ajuste este diretório para localizar todos os bancos centrais da instalação.
 # Nao crie a pasta da rede automaticamente se o servidor estiver offline.
 # ============================================================================
 GPRINT_DIRETORIO_DADOS = r"\\192.168.200.253\producao\____REPOSITORIO GERAL POD\UICLAP\LOGS"
 GPRINT_BANCO_HISTORICO = os.path.join(GPRINT_DIRETORIO_DADOS, "impressoes.db")
 GPRINT_BANCO_EQUIPAMENTOS = os.path.join(GPRINT_DIRETORIO_DADOS, "equipamentos.db")
+GPRINT_BANCO_ACESSOS = os.path.join(GPRINT_DIRETORIO_DADOS, "ACESSOS", "acessos.db")
 # ============================================================================
 # GPRINT - BASE DO REFAZER (perdas e resultados), SEM ALTERAR MONTAGEM OU LPR
 # Banco local por estacao para durabilidade + sincronizacao em lote para rede.
@@ -273,12 +277,6 @@ class GPrintRefazerRepositorio:
             return conexao.execute(consulta, parametros).fetchall()
 
 
-# Senha de acesso a Configuracoes > Equipamentos.
-# ALTERE antes de compilar o EXE. Nunca use a senha real em um GitHub publico.
-# Protege a interface do cadastro; nao substitui permissoes da pasta de rede.
-GPRINT_SENHA_ADMIN_EQUIPAMENTOS = "ADMINISTRADOR123"
-
-
 # ============================================================================
 # GPRINT - HISTORICO EM LOTES / FILA LOCAL DURAVEL
 # Nao modifica imposicao de PDFs, montagem ou comandos LPR.
@@ -405,14 +403,14 @@ _GPRINT_CRIAR_LOGS = """
         maquina TEXT, ip TEXT, formato TEXT, modo TEXT,
         quantidade INTEGER, status TEXT, erro TEXT, copia TEXT,
         usuario TEXT, montagem_ok INTEGER DEFAULT 0,
-        envio_ok INTEGER DEFAULT 0
+        envio_ok INTEGER DEFAULT 0, cliente TEXT DEFAULT ''
     )
 """
 _GPRINT_INSERIR_LOG = """
     INSERT INTO logs
     (data_hora, lote, pilha, arquivo, maquina, ip, formato, modo,
-     quantidade, status, erro, copia, usuario, montagem_ok, envio_ok)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     quantidade, status, erro, copia, usuario, montagem_ok, envio_ok, cliente)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -469,6 +467,8 @@ def gprint_ler_pendentes(limite=GPRINT_TAMANHO_LOTE_BANCO,
 
 def gprint_criar_schema_impressoes(conexao):
     conexao.execute(_GPRINT_CRIAR_LOGS)
+    if not any(coluna[1] == 'cliente' for coluna in conexao.execute('PRAGMA table_info(logs)')):
+        conexao.execute("ALTER TABLE logs ADD COLUMN cliente TEXT DEFAULT ''")
     conexao.execute("""
         CREATE TABLE IF NOT EXISTS gprint_ids_recebidos (
             evento_id TEXT PRIMARY KEY,
@@ -481,7 +481,7 @@ def gprint_gravar_lote_central(caminho_central, eventos):
     """Uma trava / uma transacao por lote, compatível com a tabela existente.
 
     gprint_ids_recebidos impede duplicacoes se a rede falhar DEPOIS do commit
-    mas ANTES de apagar a fila local. Nao altera colunas da tabela logs.
+    mas ANTES de apagar a fila local.
     """
     if not eventos:
         return 0
@@ -508,7 +508,7 @@ def gprint_gravar_lote_central(caminho_central, eventos):
                     dados.get('modo', ''), dados.get('quantidade', 0),
                     dados.get('status', ''), dados.get('erro', ''),
                     dados.get('copia', ''), dados.get('usuario', ''),
-                    dados.get('montagem_ok', 0), dados.get('envio_ok', 0)
+                    dados.get('montagem_ok', 0), dados.get('envio_ok', 0), dados.get('cliente', '')
                 )
                 conexao.execute(_GPRINT_INSERIR_LOG, valores)
                 novos += 1
@@ -1215,27 +1215,6 @@ def gprint_centralizar_janela(janela, parent=None, largura=None, altura=None):
     janela.deiconify()
 
 
-def gprint_autorizar_relatorio(parent):
-    """Solicita a MESMA senha definida para administrar os equipamentos."""
-    senha_configurada = GPRINT_SENHA_ADMIN_EQUIPAMENTOS
-    if not senha_configurada.strip() or senha_configurada == 'ALTERE_ESTA_SENHA_ANTES_DE_USAR':
-        messagebox.showwarning('GPrint - Acesso restrito',
-            'Configure a senha administrativa antes de consultar os relatórios.',
-            parent=parent)
-        return False
-    senha = simpledialog.askstring('GPrint - Relatorio de perdas',
-        'Informe a senha administrativa para consultar as perdas:',
-        show='*', parent=parent)
-    if senha is None:
-        return False
-    if not hmac.compare_digest(senha, senha_configurada):
-        messagebox.showerror('GPrint - Acesso negado',
-            'Senha incorreta. O resumo de perdas permanece protegido.',
-            parent=parent)
-        return False
-    return True
-
-
 class GPrintGerenciadorFilas(tk.Toplevel):
     """Janela de filas de UMA maquina, visivel somente apos senha administrativa."""
     def __init__(self, cadastro, equipamento):
@@ -1559,185 +1538,6 @@ class GPrintCadastroEquipamentosTab(ttk.Frame):
             return
         self._janela_filas=GPrintGerenciadorFilas(self,row)
 
-class GPrintCadastroOperadoresTab(ttk.Frame):
-    """Cadastro e edicao dos operadores do Refazer na subaba restrita de Configuracoes.
-
-    Os nomes continuam em equipamentos.db. A exclusao nunca apaga o historico
-    de retrabalhos no refazer.db, que guarda o nome usado em cada registro.
-    """
-    def __init__(self, parent, app):
-        super().__init__(parent)
-        self.app = app
-        self.repo = app.repositorio_equipamentos
-        self.nome_var = tk.StringVar()
-        self.estado_var = tk.StringVar(value='Selecione um operador para editar, ou clique em Novo.')
-        self.operador_id = None
-        self.dados = {}
-        self._montar_tela()
-
-    def _montar_tela(self):
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
-        formulario = ttk.LabelFrame(self, text='Operadores do Refazer — cadastro central', padding=12)
-        formulario.grid(row=0, column=0, sticky='ew', padx=10, pady=8)
-        formulario.columnconfigure(1, weight=1)
-        ttk.Label(formulario, text='Nome:').grid(row=0, column=0, sticky='w', padx=(0, 8))
-        self.entry_nome = ttk.Entry(formulario, textvariable=self.nome_var)
-        self.entry_nome.grid(row=0, column=1, sticky='ew', padx=5)
-        self.entry_nome.bind('<Return>', lambda _event: self.salvar())
-        botoes = ttk.Frame(formulario)
-        botoes.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(12, 4))
-        ttk.Button(botoes, text='Novo operador', command=self.novo).pack(side=tk.LEFT, padx=3)
-        ttk.Button(botoes, text='Editar selecionado', command=self.editar,
-                   bootstyle=INFO).pack(side=tk.LEFT, padx=3)
-        ttk.Button(botoes, text='Salvar cadastro / edicao', command=self.salvar,
-                   bootstyle=SUCCESS).pack(side=tk.LEFT, padx=3)
-        ttk.Label(formulario, textvariable=self.estado_var, bootstyle=SECONDARY).grid(
-            row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
-
-        painel = ttk.LabelFrame(self, text='Operadores cadastrados', padding=8)
-        painel.grid(row=1, column=0, sticky='nsew', padx=10, pady=5)
-        painel.columnconfigure(0, weight=1)
-        painel.rowconfigure(0, weight=1)
-        self.lista = ttk.Treeview(painel, columns=('nome', 'situacao'),
-                                  show='headings', selectmode='browse', height=12)
-        self.lista.heading('nome', text='Operador')
-        self.lista.heading('situacao', text='Situacao')
-        self.lista.column('nome', width=400, anchor='w')
-        self.lista.column('situacao', width=125, anchor='center')
-        self.lista.grid(row=0, column=0, sticky='nsew')
-        barra = ttk.Scrollbar(painel, orient=tk.VERTICAL, command=self.lista.yview)
-        barra.grid(row=0, column=1, sticky='ns')
-        self.lista.configure(yscrollcommand=barra.set)
-        self.lista.bind('<<TreeviewSelect>>', self.selecionar)
-        self.lista.bind('<Double-1>', self._editar_por_duplo_clique)
-
-        acoes = ttk.Frame(self, padding=(10, 4))
-        acoes.grid(row=2, column=0, sticky='ew')
-        ttk.Button(acoes, text='Ativar / Desativar', command=self.alternar,
-                   bootstyle=WARNING).pack(side=tk.LEFT, padx=3)
-        ttk.Button(acoes, text='Excluir operador', command=self.excluir,
-                   bootstyle=DANGER).pack(side=tk.LEFT, padx=3)
-        ttk.Button(acoes, text='Atualizar lista', command=self.atualizar).pack(side=tk.RIGHT, padx=3)
-        ttk.Label(self,
-                  text='Alteracoes afetam os operadores disponiveis no Refazer. '
-                       'Registros antigos de perdas permanecem preservados.',
-                  bootstyle=SECONDARY).grid(row=3, column=0, sticky='w', padx=15, pady=8)
-
-    def _erro(self, exc):
-        messagebox.showerror('GPrint - Operadores',
-                             f'Nao foi possivel concluir a operacao.\n{exc}', parent=self)
-
-    def novo(self):
-        self.operador_id = None
-        self.nome_var.set('')
-        selecionados = self.lista.selection()
-        if selecionados:
-            self.lista.selection_remove(*selecionados)
-        self.estado_var.set('Novo operador: digite o nome e clique em Salvar.')
-        self.entry_nome.focus_set()
-
-    def atualizar(self, selecionar_id=None):
-        """Recarrega somente sob demanda, sem consultar o banco na abertura geral."""
-        try:
-            anterior = str(selecionar_id or self.operador_id or '')
-            linhas = self.repo.listar_operadores(incluir_inativos=True)
-            self.dados = {str(r['id']): r for r in linhas}
-            antigos = self.lista.get_children()
-            if antigos:
-                self.lista.delete(*antigos)
-            for r in linhas:
-                self.lista.insert('', 'end', iid=str(r['id']),
-                                  values=(r['nome'], 'Ativo' if r['ativo'] else 'Inativo'))
-            if anterior and anterior in self.dados:
-                self.lista.selection_set(anterior)
-                self.lista.see(anterior)
-                self.selecionar()
-            else:
-                self.operador_id = None
-                self.nome_var.set('')
-                self.estado_var.set('Selecione um operador para editar, ou clique em Novo.')
-        except Exception as exc:
-            self._erro(exc)
-
-    def selecionar(self, _event=None):
-        selecionado = self.lista.selection()
-        if not selecionado:
-            return
-        linha = self.dados.get(selecionado[0])
-        if linha:
-            self.operador_id = linha['id']
-            self.nome_var.set(linha['nome'])
-            self.estado_var.set(f"Operador selecionado: {linha['nome']}. Pode editar e salvar.")
-
-    def _editar_por_duplo_clique(self, event):
-        item = self.lista.identify_row(event.y)
-        if item and item in self.dados:
-            self.lista.selection_set(item)
-            self.selecionar()
-            self.editar()
-
-    def editar(self):
-        if self.operador_id is None or str(self.operador_id) not in self.dados:
-            messagebox.showwarning('GPrint - Operadores',
-                                   'Selecione um operador na tabela para editar.', parent=self)
-            return
-        self.entry_nome.focus_set()
-        self.entry_nome.selection_range(0, tk.END)
-
-    def salvar(self):
-        nome = self.nome_var.get().strip()
-        if not nome:
-            messagebox.showwarning('GPrint - Operadores',
-                                   'Informe o nome do operador.', parent=self)
-            return
-        try:
-            operador_id = self.repo.salvar_operador(nome, self.operador_id)
-            self.atualizar(selecionar_id=operador_id)
-            self.app.aba_refazer.atualizar_operadores_refazer()
-            self.estado_var.set('Cadastro salvo com sucesso. Alteracoes disponiveis no Refazer.')
-        except Exception as exc:
-            self._erro(exc)
-
-    def alternar(self):
-        linha = self.dados.get(str(self.operador_id))
-        if linha is None:
-            messagebox.showwarning('GPrint - Operadores',
-                                   'Selecione um operador para ativar ou desativar.', parent=self)
-            return
-        novo_ativo = not bool(linha['ativo'])
-        acao = 'Ativar' if novo_ativo else 'Desativar'
-        if not messagebox.askyesno('GPrint - Operadores',
-                                   f"{acao} o operador '{linha['nome']}'?", parent=self):
-            return
-        try:
-            self.repo.alterar_ativo_operador(linha['id'], novo_ativo)
-            self.atualizar(selecionar_id=linha['id'])
-            self.app.aba_refazer.atualizar_operadores_refazer()
-        except Exception as exc:
-            self._erro(exc)
-
-    def excluir(self):
-        linha = self.dados.get(str(self.operador_id))
-        if linha is None:
-            messagebox.showwarning('GPrint - Operadores',
-                                   'Selecione um operador para excluir.', parent=self)
-            return
-        if not messagebox.askyesno('GPrint - Excluir operador',
-                f"Excluir o cadastro de '{linha['nome']}'?\n\n"
-                'Ele deixara de aparecer para novos retrabalhos.\n'
-                'O historico de perdas ja registrado sera preservado.', parent=self):
-            return
-        try:
-            if not self.repo.excluir_operador(linha['id']):
-                raise ValueError('Operador nao encontrado no cadastro central.')
-            self.novo()
-            self.atualizar()
-            self.app.aba_refazer.atualizar_operadores_refazer()
-        except Exception as exc:
-            self._erro(exc)
-
-
 class GPrintCadastroSetoresTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=14)
@@ -1899,7 +1699,7 @@ class GPrintCadastroPastasRefazerTab(ttk.Frame):
 
 
 class GPrintBancosAdministrativos:
-    """Backups externos e restauração dos três bancos centrais."""
+    """Backups externos e restauração dos bancos centrais do GPrint."""
     def __init__(self, equipamentos):
         self.equipamentos = equipamentos
         self.caminhos = {
@@ -1909,15 +1709,15 @@ class GPrintBancosAdministrativos:
         }
 
     @staticmethod
-    def _uri_leitura(caminho):
+    def _uri_banco(caminho, modo='ro'):
         caminho = caminho.resolve()
         uri = caminho.as_uri()
         if caminho.drive.startswith('\\\\'):
             # SQLite espera um caminho UNC com autoridade vazia na URI.
             uri = 'file:////' + uri.removeprefix('file://')
-        return uri + '?mode=ro'
+        return f'{uri}?mode={modo}'
 
-    def gerar_pacote(self, pasta_destino, vazio=False):
+    def gerar_pacote(self, pasta_destino, vazio=False, *, acessos=None, admin=None):
         pasta_destino = Path(pasta_destino)
         tipo = 'GPrint_bancos_vazios' if vazio else 'GPrint_backup'
         destino = pasta_destino / f'{tipo}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}'
@@ -1930,9 +1730,13 @@ class GPrintBancosAdministrativos:
                 for nome, central in self.caminhos.items():
                     if not central.is_file():
                         raise ValueError(f'Não foi possível localizar {nome} na pasta central LOGS.')
-                    with closing(sqlite3.connect(self._uri_leitura(central), uri=True, timeout=15)) as origem:
+                    with closing(sqlite3.connect(self._uri_banco(central), uri=True, timeout=15)) as origem:
                         with closing(sqlite3.connect(pasta / nome)) as copia:
                             origem.backup(copia)
+                if acessos is not None:
+                    pasta_acessos = pasta / 'ACESSOS'
+                    pasta_acessos.mkdir()
+                    acessos.exportar_backup(admin, pasta_acessos / 'acessos.db')
             pasta.rename(destino)
         return destino
 
@@ -1943,9 +1747,17 @@ class GPrintBancosAdministrativos:
             ('impressoes.db', gprint_criar_schema_impressoes), ('refazer.db', gprint_criar_schema_refazer)
         ):
             with closing(sqlite3.connect(caminhos[nome], timeout=15)) as conn, conn:
+                conn.execute('BEGIN IMMEDIATE')
                 criar_schema(conn)
 
-    def importar_pacote(self, pasta_origem):
+    def importar_pacote(self, pasta_origem, *, acessos=None, admin=None):
+        origem_acessos = Path(pasta_origem) / 'ACESSOS' / 'acessos.db'
+        tem_acessos = origem_acessos.is_file()
+        if tem_acessos:
+            if acessos is None or admin is None:
+                raise PermissionError('Entre como administrador para restaurar o banco de acessos.')
+            if acessos.caminho.exists() and origem_acessos.samefile(acessos.caminho):
+                raise ValueError('Selecione uma cópia do banco de acessos, fora da pasta central em uso.')
         fontes = {nome: Path(pasta_origem) / nome for nome in self.caminhos}
         for nome, caminho in fontes.items():
             if not caminho.is_file():
@@ -1973,11 +1785,18 @@ class GPrintBancosAdministrativos:
             for nome, alias in aliases.items():
                 if alias != 'main':
                     conn.execute(f'ATTACH DATABASE ? AS {alias}', (str(self.caminhos[nome]),))
-                conn.execute(f'ATTACH DATABASE ? AS origem_{alias}', (self._uri_leitura(fontes[nome]),))
+                conn.execute(f'ATTACH DATABASE ? AS origem_{alias}', (self._uri_banco(fontes[nome]),))
                 modo = conn.execute(f'PRAGMA {alias}.journal_mode').fetchone()[0]
                 if modo not in ('delete', 'truncate', 'persist'):
                     raise ValueError(f'{nome}: modo de journal {modo} incompatível com restauração conjunta.')
                 conn.execute(f'PRAGMA {alias}.synchronous = FULL')
+            if tem_acessos:
+                conn.execute('ATTACH DATABASE ? AS acessos', (self._uri_banco(acessos.caminho, modo='rw'),))
+                conn.execute('ATTACH DATABASE ? AS origem_acessos', (self._uri_banco(origem_acessos),))
+                modo = conn.execute('PRAGMA acessos.journal_mode').fetchone()[0]
+                if modo not in ('delete', 'truncate', 'persist'):
+                    raise ValueError(f'acessos.db: modo de journal {modo} incompatível com restauração conjunta.')
+                conn.execute('PRAGMA acessos.synchronous = FULL')
             conn.execute('BEGIN IMMEDIATE')
             operacoes = []
             for alias, tabela, colunas in estruturas:
@@ -1992,6 +1811,8 @@ class GPrintBancosAdministrativos:
                 disponiveis = {r[1] for r in conn.execute(f'PRAGMA {origem}.table_info({tabela})')}
                 if objeto != ('table',) or not set(colunas) <= disponiveis:
                     raise ValueError(f'O backup não tem uma estrutura compatível para {tabela}.')
+                if alias == 'impressoes' and tabela == 'logs' and 'cliente' in disponiveis:
+                    colunas = (*colunas, 'cliente')
                 if tabela == 'pastas_clientes_refazer':
                     slots = conn.execute(f'SELECT slot FROM {origem}.{tabela} ORDER BY slot').fetchall()
                     if slots != [(slot,) for slot in range(6)]:
@@ -2004,6 +1825,10 @@ class GPrintBancosAdministrativos:
                 if colunas:
                     conn.execute(f'INSERT INTO {alias}.{tabela} ({colunas}) '
                                  f'SELECT {colunas} FROM origem_{alias}.{tabela}')
+            if tem_acessos:
+                conn.row_factory = sqlite3.Row
+                acessos.restaurar_backup(conn, admin)
+        return tem_acessos
 
 
 class GPrintBancoAdministrativoTab(ttk.Frame):
@@ -2014,12 +1839,12 @@ class GPrintBancoAdministrativoTab(ttk.Frame):
         self.columnconfigure(0, weight=1)
         ttk.Label(self, text='Bancos centrais da pasta LOGS', font=('Segoe UI', 12, 'bold')).grid(
             row=0, column=0, columnspan=2, sticky='w')
-        ttk.Label(self, text='equipamentos.db  |  impressoes.db  |  refazer.db').grid(
+        ttk.Label(self, text='equipamentos.db  |  impressoes.db  |  refazer.db  |  ACESSOS/acessos.db').grid(
             row=1, column=0, columnspan=2, sticky='w', pady=(5, 14))
         opcoes = (
-            ('Exportar bancos', 'Cria uma pasta de backup com os três arquivos .db.', self._exportar),
-            ('Importar bancos', 'Restaura os três arquivos de uma pasta de backup.', self._importar),
-            ('Gerar bancos vazios', 'Cria os três arquivos com suas tabelas, prontos para uso.',
+            ('Exportar bancos', 'Salva cadastros, histórico, retrabalho, usuários e limites do Miolo.', self._exportar),
+            ('Importar bancos', 'Restaura os dados operacionais e recupera usuários e limites presentes no backup.', self._importar),
+            ('Gerar bancos vazios', 'Cria os bancos operacionais para iniciar uma instalação com um novo administrador.',
              self._gerar_vazios),
         )
         for linha, (titulo, descricao, acao) in enumerate(opcoes, 2):
@@ -2038,7 +1863,10 @@ class GPrintBancoAdministrativoTab(ttk.Frame):
         if not destino:
             return
         try:
-            pasta = self.bancos.gerar_pacote(destino, vazio=vazio)
+            if not self.app.permitir_trabalho():
+                return
+            pasta = self.bancos.gerar_pacote(destino, vazio=vazio,
+                                            acessos=self.app.acessos, admin=self.app.conta)
         except (ValueError, GPrintCadastroErro, OSError, sqlite3.Error) as erro:
             messagebox.showerror(titulo, str(erro), parent=self)
         else:
@@ -2046,22 +1874,868 @@ class GPrintBancoAdministrativoTab(ttk.Frame):
 
     def _importar(self):
         origem = filedialog.askdirectory(
-            parent=self, title='Selecione a pasta com equipamentos.db, impressoes.db e refazer.db')
+            parent=self, title='Selecione a pasta do backup do GPrint')
         if not origem or not messagebox.askyesno(
             'GPrint - Confirmar restauração',
             'Substituir os cadastros, o histórico de impressões e os registros de retrabalho '
-            'pelos dados da pasta selecionada?\n\n'
+            'pelos dados da pasta selecionada? Se houver dados de acesso, contas de operadores '
+            'com o mesmo login serão atualizadas. O administrador atual será preservado.\n\n'
             'A alteração vale para todas as estações que usam os bancos centrais.',
             parent=self,
         ):
             return
         try:
-            self.bancos.importar_pacote(origem)
+            if not self.app.permitir_trabalho():
+                return
+            restaurou_acessos = self.bancos.importar_pacote(
+                origem, acessos=self.app.acessos, admin=self.app.conta)
+            if restaurou_acessos:
+                self.app.atualizar_horario_saida(self.app.acessos.verificar_sessao(self.app.conta))
         except (ValueError, GPrintCadastroErro, OSError, sqlite3.Error) as erro:
             messagebox.showerror('GPrint - Importar bancos', str(erro), parent=self)
             return
         self.app.aba_config.atualizar_cadastros_apos_importacao()
-        messagebox.showinfo('GPrint - Importar bancos', 'Os três bancos foram restaurados.', parent=self)
+        mensagem = 'Os bancos operacionais foram restaurados.'
+        if restaurou_acessos:
+            mensagem += ('\nUsuários, política de sessão e limites do Miolo também foram recuperados. '
+                         'Habilite novamente a troca de senha pelo perfil para os operadores que precisarem.')
+        messagebox.showinfo('GPrint - Importar bancos', mensagem, parent=self)
+
+
+# A base de acesso fica em uma pasta com permissões próprias.
+GPRINT_PERFIS = {
+    'impressao': 'Impressão',
+    'preimpressao': 'Pré-impressão',
+    'admin': 'Administrador',
+}
+GPRINT_VERSAO_EXE = re.compile(r'GPrint_(\d{8})_(\d{6})_(\d{3})\.exe', re.IGNORECASE)
+GPRINT_INTERVALO_SESSAO = 3600
+
+
+@dataclass(frozen=True)
+class GPrintConta:
+    login: str
+    perfil: str
+    revisao: int
+    nome: str = ''
+    revisao_senha: str = ''
+
+    @property
+    def admin(self):
+        return self.perfil == 'admin'
+
+    @property
+    def preimpressao(self):
+        return self.perfil in ('admin', 'preimpressao')
+
+
+class GPrintAcessos:
+    def __init__(self, caminho=GPRINT_BANCO_ACESSOS):
+        self.caminho = Path(caminho)
+
+    @contextmanager
+    def _conectar(self, escrita=False, criar=False, caminho=None):
+        modo = 'rwc' if criar else 'rw' if escrita else 'ro'
+        uri = (caminho or self.caminho).absolute().as_uri()
+        if uri.startswith('file://') and not uri.startswith('file:///'):
+            uri = 'file:////' + uri.removeprefix('file://')
+        with closing(sqlite3.connect(f'{uri}?mode={modo}', uri=True, timeout=5)) as con, con:
+            con.row_factory = sqlite3.Row
+            con.execute('PRAGMA trusted_schema = OFF')
+            if escrita or criar:
+                con.execute('BEGIN IMMEDIATE')
+            yield con
+
+    @staticmethod
+    def _login(login):
+        login = login.strip().lower()
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{2,31}', login):
+            raise ValueError('Use de 3 a 32 caracteres no login: letras sem acento, números, ponto, hífen ou _.')
+        return login
+
+    @staticmethod
+    def _hash(senha, sal):
+        return hashlib.pbkdf2_hmac('sha256', senha.encode('utf-8'), sal, 600_000)
+
+    @classmethod
+    def _nova_credencial(cls, senha, perfil='impressao'):
+        minimo = gprint_minimo_senha(perfil)
+        if not minimo <= len(senha) <= 128 or not senha.strip():
+            raise ValueError(f'A senha precisa ter de {minimo} a 128 caracteres.')
+        sal = os.urandom(32)
+        return sal, cls._hash(senha, sal)
+
+    def criar_primeiro_admin(self, login, senha):
+        login = self._login(login)
+        sal, segredo = self._nova_credencial(senha, 'admin')
+        self.caminho.parent.mkdir(exist_ok=True)
+        with self._conectar(criar=True) as con:
+            con.execute("""CREATE TABLE IF NOT EXISTS contas (
+                login TEXT PRIMARY KEY COLLATE NOCASE,
+                perfil TEXT NOT NULL CHECK(perfil IN ('admin','impressao','preimpressao')),
+                sal BLOB NOT NULL, segredo BLOB NOT NULL,
+                ativo INTEGER NOT NULL DEFAULT 1 CHECK(ativo IN (0,1)),
+                revisao INTEGER NOT NULL DEFAULT 1,
+                nome TEXT NOT NULL DEFAULT '',
+                troca_pessoal INTEGER NOT NULL DEFAULT 0,
+                excluido INTEGER NOT NULL DEFAULT 0
+            )""")
+            con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_unico ON contas(perfil) WHERE perfil='admin'")
+            con.execute("""CREATE TABLE IF NOT EXISTS politica (
+                id INTEGER PRIMARY KEY CHECK(id=1), hora_saida TEXT NOT NULL DEFAULT ''
+            )""")
+            if con.execute('SELECT 1 FROM contas LIMIT 1').fetchone():
+                raise ValueError('O cadastro inicial do administrador já foi concluído.')
+            con.execute('INSERT INTO contas(login,perfil,sal,segredo) VALUES (?,?,?,?)',
+                        (login, 'admin', sal, segredo))
+            con.execute('INSERT INTO politica(id) VALUES (1)')
+            self._criar_limites_miolo(con)
+
+    @staticmethod
+    def _conta(linha, revisao_senha=''):
+        nome = linha['nome'] if 'nome' in linha.keys() else ''
+        return GPrintConta(linha['login'], linha['perfil'], linha['revisao'], nome, revisao_senha)
+
+    @staticmethod
+    def _troca_pessoal(linha):
+        return (linha['perfil'] != 'admin' and 'troca_pessoal' in linha.keys()
+                and bool(linha['troca_pessoal']))
+
+    def _caminho_senha(self, login):
+        # O cadastro central continua restrito. A estação recebe escrita apenas na pasta da conta.
+        return self.caminho.parent / 'SENHAS' / self._login(login) / 'senha.db'
+
+    @staticmethod
+    def _credencial_base(linha):
+        return linha['sal'], linha['segredo'], ''
+
+    def _ler_senha_pessoal(self, con, linha):
+        senha = con.execute('SELECT sal, segredo, revisao FROM senha WHERE id=1 AND referencia=?',
+                            (linha['segredo'],)).fetchone()
+        if senha is None:
+            return self._credencial_base(linha)
+        sal, segredo, revisao = senha
+        if (not isinstance(sal, bytes) or len(sal) != 32 or not isinstance(segredo, bytes)
+                or len(segredo) != 32 or not isinstance(revisao, str) or not revisao):
+            raise sqlite3.DatabaseError('Credencial pessoal inválida.')
+        return sal, segredo, revisao
+
+    def _credencial_vigente(self, linha):
+        if self._troca_pessoal(linha) and linha['segredo']:
+            with self._conectar(caminho=self._caminho_senha(linha['login'])) as con:
+                return self._ler_senha_pessoal(con, linha)
+        return self._credencial_base(linha)
+
+    def _nome_vigente(self, linha):
+        nome_base = linha['nome'] if 'nome' in linha.keys() else ''
+        if self._troca_pessoal(linha):
+            try:
+                with self._conectar(caminho=self._caminho_senha(linha['login'])) as con:
+                    if con.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='perfil'").fetchone():
+                        perfil = con.execute('SELECT nome FROM perfil WHERE id=1').fetchone()
+                        if perfil and isinstance(perfil[0], str) and 1 <= len(perfil[0]) <= 80:
+                            return perfil[0].upper()
+            except (OSError, sqlite3.Error):
+                logging.warning('Não foi possível consultar o nome de %s.', linha['login'])
+        return nome_base
+
+    def preparar_troca_senha(self, admin, login):
+        """Provisiona somente o arquivo que poderá ser alterado pelo operador."""
+        login = self._login(login)
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, admin, admin=True)
+            linha = con.execute('SELECT * FROM contas WHERE login=?', (login,)).fetchone()
+            if not linha or linha['perfil'] == 'admin' or self._excluida(linha):
+                raise ValueError('Selecione uma conta de operador.')
+            caminho = self._caminho_senha(login)
+            caminho.parent.mkdir(parents=True, exist_ok=True)
+            with self._conectar(criar=True, caminho=caminho) as senha:
+                senha.execute("""CREATE TABLE IF NOT EXISTS senha (
+                    id INTEGER PRIMARY KEY CHECK(id=1), referencia BLOB NOT NULL,
+                    sal BLOB NOT NULL, segredo BLOB NOT NULL, revisao TEXT NOT NULL
+                )""")
+                if not self._troca_pessoal(linha):
+                    senha.execute('DELETE FROM senha WHERE id=1')
+                    senha.execute('DROP TABLE IF EXISTS perfil')
+            if not self._tem_coluna_contas(con, 'troca_pessoal'):
+                con.execute('ALTER TABLE contas ADD COLUMN troca_pessoal INTEGER NOT NULL DEFAULT 0')
+            con.execute('UPDATE contas SET troca_pessoal=1 WHERE login=?', (login,))
+        return caminho.parent
+
+    @staticmethod
+    def _hora_saida(con):
+        linha = con.execute('SELECT hora_saida FROM politica WHERE id=1').fetchone()
+        if linha is None:
+            raise sqlite3.DatabaseError('Política de sessão não cadastrada.')
+        return linha[0]
+
+    def autenticar(self, login, senha):
+        if len(login) > 128 or len(senha) > 128:
+            raise ValueError('Usuário ou senha inválidos.')
+        login = login.strip().lower()
+        with self._conectar() as con:
+            linha = con.execute('SELECT * FROM contas WHERE login=?', (login,)).fetchone()
+            horario = self._hora_saida(con)
+        sal, segredo, revisao = (self._credencial_vigente(linha) if linha and linha['ativo'] and not self._excluida(linha)
+                                 else (bytes(32), b'', ''))
+        calculado = self._hash(senha, sal or bytes(32))
+        if not hmac.compare_digest(calculado, segredo):
+            raise ValueError('Usuário ou senha inválidos.')
+        return replace(self._conta(linha, revisao), nome=self._nome_vigente(linha)), horario
+
+    def _validar_conta(self, con, conta, admin=False, banco='main'):
+        linha = con.execute(f'SELECT * FROM {banco}.contas WHERE login=?', (conta.login,)).fetchone()
+        if (linha is None or not linha['ativo'] or self._excluida(linha)
+                or replace(self._conta(linha, conta.revisao_senha), nome=conta.nome) != conta):
+            raise PermissionError('A sessão foi alterada. Saia e entre novamente.')
+        if admin and not conta.admin:
+            raise PermissionError('Operação disponível apenas ao administrador.')
+        if self._credencial_vigente(linha)[2] != conta.revisao_senha:
+            raise PermissionError('A senha foi alterada. Saia e entre novamente.')
+        return linha
+
+    def verificar_sessao(self, conta):
+        with self._conectar() as con:
+            self._validar_conta(con, conta)
+            return self._hora_saida(con)
+
+    def listar(self, admin):
+        with self._conectar() as con:
+            self._validar_conta(con, admin, admin=True)
+            nome = 'nome' if self._tem_coluna_contas(con, 'nome') else "'' AS nome"
+            troca = 'troca_pessoal' if self._tem_coluna_contas(con, 'troca_pessoal') else '0 AS troca_pessoal'
+            contas = con.execute(f"""SELECT login, perfil, ativo, {nome},
+                                     {troca},
+                                     length(segredo)>0 AS tem_senha
+                                     FROM contas WHERE {self._contas_visiveis(con)} ORDER BY login""").fetchall()
+            return [dict(linha, nome=self._nome_vigente(linha)) for linha in contas], self._hora_saida(con)
+
+    def listar_perfis(self, conta):
+        with self._conectar() as con:
+            self._validar_conta(con, conta)
+            return [replace(self._conta(linha), nome=self._nome_vigente(linha)) for linha in con.execute(f"""
+                SELECT * FROM contas
+                WHERE ativo=1 AND length(segredo)>0 AND {self._contas_visiveis(con)} ORDER BY login
+            """)]
+
+    def listar_logins(self):
+        with self._conectar() as con:
+            linhas = con.execute(f"""SELECT * FROM contas
+                WHERE ativo=1 AND length(segredo)>0 AND {self._contas_visiveis(con)}""").fetchall()
+        return sorted(((self._nome_vigente(linha) or linha['login'], linha['login']) for linha in linhas),
+                      key=lambda item: (gprint_chave_nome_login(item[0]), item[1]))
+
+    @staticmethod
+    def _tem_coluna_contas(con, nome):
+        return any(coluna['name'] == nome for coluna in con.execute('PRAGMA table_info(contas)'))
+
+    @staticmethod
+    def _excluida(linha):
+        return 'excluido' in linha.keys() and bool(linha['excluido'])
+
+    def _contas_visiveis(self, con):
+        return 'excluido=0' if self._tem_coluna_contas(con, 'excluido') else '1'
+
+    def excluir(self, admin, login):
+        """Revoga o acesso e reserva o login que identifica o histórico já gravado."""
+        login = self._login(login)
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, admin, admin=True)
+            linha = con.execute('SELECT * FROM contas WHERE login=?', (login,)).fetchone()
+            if not linha or linha['perfil'] == 'admin' or self._excluida(linha):
+                raise ValueError('Selecione uma conta de operador que esteja cadastrada.')
+            if not self._tem_coluna_contas(con, 'excluido'):
+                con.execute('ALTER TABLE contas ADD COLUMN excluido INTEGER NOT NULL DEFAULT 0')
+            if self._tem_coluna_contas(con, 'nome'):
+                con.execute("UPDATE contas SET nome='' WHERE login=?", (login,))
+            con.execute("""UPDATE contas SET excluido=1, ativo=0, sal=?, segredo=?, revisao=revisao+1
+                           WHERE login=?""", (b'', b'', login))
+
+    def salvar(self, admin, login, perfil, ativo=True, senha=None, criar=False):
+        login = self._login(login)
+        if perfil not in ('impressao', 'preimpressao'):
+            raise ValueError('Escolha Impressão ou Pré-impressão.')
+        credencial = self._nova_credencial(senha) if senha is not None else None
+        if criar and credencial is None:
+            raise ValueError('Informe a senha inicial.')
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, admin, admin=True)
+            if criar:
+                try:
+                    con.execute('INSERT INTO contas(login,perfil,ativo,sal,segredo) VALUES (?,?,?,?,?)',
+                                (login, perfil, int(ativo), *credencial))
+                except sqlite3.IntegrityError as erro:
+                    raise ValueError('Já existe uma conta com esse login.') from erro
+            else:
+                existente = con.execute('SELECT * FROM contas WHERE login=?', (login,)).fetchone()
+                if existente is None or existente['perfil'] == 'admin' or self._excluida(existente):
+                    raise ValueError('Selecione uma conta de Impressão ou Pré-impressão.')
+                if credencial:
+                    con.execute('UPDATE contas SET sal=?, segredo=?, revisao=revisao+1 WHERE login=?',
+                                (*credencial, login))
+                else:
+                    con.execute("""UPDATE contas SET perfil=?, ativo=?, revisao=revisao+1
+                                   WHERE login=? AND (perfil<>? OR ativo<>?)""",
+                                (perfil, int(ativo), login, perfil, int(ativo)))
+
+    def alterar_senha(self, conta, atual, nova):
+        if len(atual) > 128:
+            raise ValueError('Senha atual incorreta.')
+        with self._conectar() as con:
+            linha = self._validar_conta(con, conta)
+        if not conta.admin and not self._troca_pessoal(linha):
+            raise PermissionError('Solicite à Administração Central que habilite a troca de senha para esta conta.')
+        sal_atual, segredo_atual, revisao_atual = self._credencial_vigente(linha)
+        if revisao_atual != conta.revisao_senha:
+            raise PermissionError('A senha foi alterada. Saia e entre novamente.')
+        if not hmac.compare_digest(self._hash(atual, sal_atual), segredo_atual):
+            raise ValueError('Senha atual incorreta.')
+        sal, segredo = self._nova_credencial(nova, conta.perfil)
+        if not conta.admin:
+            caminho = self._caminho_senha(conta.login)
+            revisao = uuid.uuid4().hex
+            with self._conectar(escrita=True, caminho=caminho) as con:
+                if self._ler_senha_pessoal(con, linha)[2] != conta.revisao_senha:
+                    raise PermissionError('A senha foi alterada. Saia e entre novamente.')
+                con.execute("""INSERT INTO senha(id,referencia,sal,segredo,revisao) VALUES (1,?,?,?,?)
+                           ON CONFLICT(id) DO UPDATE SET referencia=excluded.referencia, sal=excluded.sal,
+                                                        segredo=excluded.segredo, revisao=excluded.revisao""",
+                            (linha['segredo'], sal, segredo, revisao))
+            atualizada = replace(conta, revisao_senha=revisao)
+            self.verificar_sessao(atualizada)
+            return atualizada
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, conta, admin=True)
+            con.execute('UPDATE contas SET sal=?, segredo=?, revisao=revisao+1 WHERE login=?',
+                        (sal, segredo, conta.login))
+        return replace(conta, revisao=conta.revisao + 1)
+
+    def alterar_nome(self, conta, senha, nome):
+        nome = ' '.join(nome.split()).upper()
+        if not 1 <= len(nome) <= 80:
+            raise ValueError('Informe um nome com até 80 caracteres.')
+        if len(senha) > 128:
+            raise ValueError('Senha atual incorreta.')
+        with self._conectar() as con:
+            linha = self._validar_conta(con, conta)
+            sal, segredo, _ = self._credencial_vigente(linha)
+        if not hmac.compare_digest(self._hash(senha, sal), segredo):
+            raise ValueError('Senha atual incorreta.')
+        if nome == conta.nome:
+            return conta
+        if not conta.admin:
+            if not self._troca_pessoal(linha):
+                raise PermissionError('Solicite à Administração Central que habilite a edição do seu perfil.')
+            caminho = self._caminho_senha(conta.login)
+            with self._conectar(escrita=True, caminho=caminho) as con:
+                if self._ler_senha_pessoal(con, linha)[2] != conta.revisao_senha:
+                    raise PermissionError('A senha foi alterada. Saia e entre novamente.')
+                con.execute("""CREATE TABLE IF NOT EXISTS perfil (
+                    id INTEGER PRIMARY KEY CHECK(id=1), nome TEXT NOT NULL
+                )""")
+                con.execute("""INSERT INTO perfil(id,nome) VALUES (1,?)
+                               ON CONFLICT(id) DO UPDATE SET nome=excluded.nome""", (nome,))
+            atualizada = replace(conta, nome=nome)
+            self.verificar_sessao(atualizada)
+            return atualizada
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, conta, admin=True)
+            if not self._tem_coluna_contas(con, 'nome'):
+                con.execute("ALTER TABLE contas ADD COLUMN nome TEXT NOT NULL DEFAULT ''")
+            con.execute('UPDATE contas SET nome=?, revisao=revisao+1 WHERE login=?', (nome, conta.login))
+        return replace(conta, nome=nome, revisao=conta.revisao + 1)
+
+    @staticmethod
+    def _criar_limites_miolo(con, banco='main'):
+        con.execute(f"""CREATE TABLE IF NOT EXISTS {banco}.limites_miolo (
+            login TEXT PRIMARY KEY COLLATE NOCASE REFERENCES contas(login),
+            max_txt INTEGER NOT NULL CHECK(max_txt >= 0),
+            montagens INTEGER NOT NULL CHECK(montagens BETWEEN 1 AND {MAX_MONTAGENS_SIMULTANEAS_MIOLO})
+        )""")
+
+    @staticmethod
+    def _tem_limites_miolo(con, banco='main'):
+        return con.execute(
+            f"SELECT 1 FROM {banco}.sqlite_schema WHERE type='table' AND name='limites_miolo'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _limites_miolo_validos(max_txt, montagens):
+        if (not isinstance(max_txt, int) or not 0 <= max_txt <= 2**63 - 1
+                or not isinstance(montagens, int) or not 1 <= montagens <= MAX_MONTAGENS_SIMULTANEAS_MIOLO):
+            raise ValueError(f'Informe um limite de TXTs a partir de 0 e de 1 a '
+                             f'{MAX_MONTAGENS_SIMULTANEAS_MIOLO} montagens simultâneas.')
+        return max_txt, montagens
+
+    def ler_limites_miolo(self, conta, login=None):
+        with self._conectar() as con:
+            self._validar_conta(con, conta, admin=login is not None)
+            if self._tem_limites_miolo(con):
+                linha = con.execute('SELECT max_txt, montagens FROM limites_miolo WHERE login=?',
+                                    (login if login is not None else conta.login,)).fetchone()
+                if linha is not None:
+                    return self._limites_miolo_validos(*linha)
+        return MAX_ARQUIVOS_TXT_MIOLO, obter_montagens_simultaneas_miolo()
+
+    def salvar_limites_miolo(self, admin, login, max_txt, montagens):
+        login = self._login(login)
+        limites = self._limites_miolo_validos(max_txt, montagens)
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, admin, admin=True)
+            linha = con.execute('SELECT * FROM contas WHERE login=?', (login,)).fetchone()
+            if linha is None or self._excluida(linha):
+                raise ValueError('Selecione um usuário cadastrado.')
+            self._criar_limites_miolo(con)
+            con.execute("""INSERT INTO limites_miolo(login,max_txt,montagens) VALUES (?,?,?)
+                          ON CONFLICT(login) DO UPDATE SET max_txt=excluded.max_txt, montagens=excluded.montagens""",
+                        (login, *limites))
+
+    def exportar_backup(self, admin, destino):
+        with self._conectar() as origem, closing(sqlite3.connect(destino)) as copia, copia:
+            origem.execute('BEGIN')
+            self._validar_conta(origem, admin, admin=True)
+            origem.backup(copia)
+            if self._tem_coluna_contas(origem, 'troca_pessoal'):
+                if not self._tem_coluna_contas(origem, 'nome'):
+                    copia.execute("ALTER TABLE contas ADD COLUMN nome TEXT NOT NULL DEFAULT ''")
+                for linha in origem.execute('SELECT * FROM contas WHERE troca_pessoal=1'):
+                    sal, segredo, _ = self._credencial_vigente(linha)
+                    copia.execute('UPDATE contas SET sal=?, segredo=?, nome=?, troca_pessoal=0 WHERE login=?',
+                                  (sal, segredo, self._nome_vigente(linha), linha['login']))
+
+    def restaurar_backup(self, con, admin):
+        """Restaura os acessos na mesma transação dos demais bancos."""
+        self._validar_conta(con, admin, admin=True, banco='acessos')
+        contas = con.execute('SELECT * FROM origem_acessos.contas').fetchall()
+        administradores = [linha['login'] for linha in contas if linha['perfil'] == 'admin']
+        if len(administradores) != 1:
+            raise ValueError('O backup de acessos precisa conter um administrador.')
+        politica = con.execute('SELECT hora_saida FROM origem_acessos.politica WHERE id=1').fetchone()
+        if politica is None or (politica[0] and not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', politica[0])):
+            raise ValueError('O backup de acessos tem uma política de sessão inválida.')
+        colunas = {linha['name'] for linha in con.execute('PRAGMA acessos.table_info(contas)')}
+        for campo, definicao in (
+            ('nome', "TEXT NOT NULL DEFAULT ''"),
+            ('excluido', 'INTEGER NOT NULL DEFAULT 0'),
+            ('troca_pessoal', 'INTEGER NOT NULL DEFAULT 0'),
+        ):
+            if campo not in colunas:
+                con.execute(f'ALTER TABLE acessos.contas ADD COLUMN {campo} {definicao}')
+
+        logins = {administradores[0]: admin.login}
+        for linha in contas:
+            perfil = linha['perfil']
+            if perfil == 'admin':
+                continue
+            login = self._login(linha['login'])
+            sal, segredo, _ = self._credencial_base(linha)
+            excluida = self._excluida(linha)
+            ativo = linha['ativo']
+            if login == admin.login:
+                raise ValueError(f'O login de operador {login} no backup coincide com o administrador atual.')
+            if (perfil not in ('impressao', 'preimpressao') or ativo not in (0, 1)
+                    or self._troca_pessoal(linha)
+                    or not isinstance(sal, bytes) or not isinstance(segredo, bytes)
+                    or (len(sal), len(segredo)) not in ((0, 0), (32, 32))):
+                raise ValueError(f'Credencial inválida no backup para {login}. Use um backup exportado pelo GPrint.')
+            con.execute("""INSERT INTO acessos.contas (login,perfil,ativo,sal,segredo,nome,excluido,troca_pessoal)
+                        VALUES (?,?,?,?,?,?,?,0) ON CONFLICT(login) DO UPDATE SET
+                        perfil=excluded.perfil, ativo=excluded.ativo, sal=excluded.sal, segredo=excluded.segredo,
+                        nome=excluded.nome, excluido=excluded.excluido, troca_pessoal=0, revisao=contas.revisao+1""",
+                        (login, perfil, ativo, sal, segredo, self._conta(linha).nome, int(excluida)))
+            logins[linha['login']] = login
+
+        if self._tem_limites_miolo(con, 'origem_acessos'):
+            self._criar_limites_miolo(con, 'acessos')
+            con.executemany('DELETE FROM acessos.limites_miolo WHERE login=?',
+                            ((login,) for login in logins.values()))
+            for login, max_txt, montagens in con.execute('SELECT login,max_txt,montagens FROM origem_acessos.limites_miolo'):
+                if login in logins:
+                    con.execute('INSERT INTO acessos.limites_miolo(login,max_txt,montagens) VALUES (?,?,?)',
+                                (logins[login], *self._limites_miolo_validos(max_txt, montagens)))
+        con.execute('UPDATE acessos.politica SET hora_saida=? WHERE id=1', (politica[0],))
+
+    def salvar_horario(self, admin, hora):
+        hora = hora.strip()
+        if hora and not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', hora):
+            raise ValueError('Informe o horário no formato HH:MM, de 00:00 a 23:59.')
+        with self._conectar(escrita=True) as con:
+            self._validar_conta(con, admin, admin=True)
+            con.execute('UPDATE politica SET hora_saida=? WHERE id=1', (hora,))
+
+
+def gprint_proxima_saida(inicio, horario):
+    if not horario:
+        return None
+    hora, minuto = map(int, horario.split(':'))
+    limite = inicio.replace(hour=hora, minute=minuto, second=0, microsecond=0)
+    return limite if limite > inicio else limite + timedelta(days=1)
+
+
+def gprint_buscar_atualizacao(executavel):
+    """Considera somente versões publicadas no mesmo diretório do executável."""
+    executavel = Path(executavel)
+    versao_atual = GPRINT_VERSAO_EXE.fullmatch(executavel.name)
+    if versao_atual is None:
+        return None
+    versao = versao_atual.groups()
+    mais_novo = None
+    for arquivo in executavel.parent.iterdir():
+        candidato = GPRINT_VERSAO_EXE.fullmatch(arquivo.name)
+        if candidato and candidato.groups() > versao and arquivo.is_file():
+            mais_novo, versao = arquivo, candidato.groups()
+    return mais_novo
+
+
+def gprint_minimo_senha(perfil):
+    return 5 if perfil == 'admin' else 10
+
+
+def gprint_solicitar_nova_senha(parent, titulo, perfil='impressao'):
+    minimo = gprint_minimo_senha(perfil)
+    senha = simpledialog.askstring(titulo, f'Nova senha ({minimo} a 128 caracteres)', show='*', parent=parent)
+    if senha is None:
+        return None
+    confirmacao = simpledialog.askstring(titulo, 'Confirme a nova senha', show='*', parent=parent)
+    if confirmacao is None:
+        return None
+    if senha != confirmacao:
+        raise ValueError('As senhas digitadas não coincidem.')
+    return senha
+
+
+class GPrintCadastroContasTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, padding=14)
+        self.app = app
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.tabela = ttk.Treeview(self, columns=('nome', 'login', 'perfil', 'ativo', 'troca'),
+                                   show='headings', selectmode='browse', height=8)
+        for coluna, texto, largura in (('nome', 'Nome do operador', 175), ('login', 'Login', 135),
+                                      ('perfil', 'Perfil', 125), ('ativo', 'Situação', 115),
+                                      ('troca', 'Edição do perfil', 120)):
+            self.tabela.heading(coluna, text=texto)
+            self.tabela.column(coluna, width=largura, minwidth=75)
+        self.tabela.grid(row=0, column=0, sticky='nsew')
+        barra = ttk.Scrollbar(self, command=self.tabela.yview)
+        barra.grid(row=0, column=1, sticky='ns')
+        self.tabela.configure(yscrollcommand=barra.set)
+        self.tabela.bind('<<TreeviewSelect>>', self._selecionar)
+
+        formulario = ttk.Frame(self)
+        formulario.grid(row=1, column=0, sticky='ew', pady=(12, 6))
+        self.login = tk.StringVar()
+        self.perfil = tk.StringVar(value=GPRINT_PERFIS['impressao'])
+        self.ativo = tk.BooleanVar(value=True)
+        ttk.Label(formulario, text='Login').pack(side='left')
+        ttk.Entry(formulario, textvariable=self.login, width=19).pack(side='left', padx=(6, 12))
+        ttk.Combobox(formulario, textvariable=self.perfil, state='readonly', width=19,
+                     values=[GPRINT_PERFIS[p] for p in ('impressao', 'preimpressao')]).pack(side='left')
+        ttk.Checkbutton(formulario, text='Ativo', variable=self.ativo).pack(side='left', padx=12)
+        ttk.Button(formulario, text='Excluir conta', command=self._excluir, bootstyle='danger-outline'
+                   ).pack(side='right')
+
+        acoes = ttk.Frame(self)
+        acoes.grid(row=2, column=0, sticky='w')
+        for texto, acao in (
+            ('Criar usuário', lambda: self._salvar(criar=True)),
+            ('Salvar perfil e situação', self._salvar),
+            ('Redefinir senha', lambda: self._salvar(redefinir=True)),
+            ('Habilitar edição do perfil', self._habilitar_troca),
+        ):
+            ttk.Button(acoes, text=texto, command=acao).pack(side='left', padx=(0, 8))
+
+        politica = ttk.LabelFrame(self, text='Sessão', padding=10)
+        politica.grid(row=3, column=0, sticky='ew', pady=(14, 0))
+        self.horario = tk.StringVar()
+        ttk.Label(politica, text='Saída diária (HH:MM)').pack(side='left')
+        ttk.Entry(politica, textvariable=self.horario, width=8).pack(side='left', padx=8)
+        ttk.Button(politica, text='Salvar horário', command=self._salvar_horario).pack(side='left')
+        ttk.Label(politica, text='Em branco desativa').pack(side='left', padx=8)
+
+    def atualizar(self):
+        try:
+            contas, horario = self.app.acessos.listar(self.app.conta)
+        except (OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Acessos', str(erro), parent=self)
+            return
+        self.contas = {linha['login']: linha for linha in contas}
+        self.tabela.delete(*self.tabela.get_children())
+        for linha in contas:
+            situacao = ('Inativo' if not linha['ativo'] else
+                        'Ativo' if linha['tem_senha'] else 'Senha pendente')
+            self.tabela.insert('', 'end', iid=linha['login'],
+                               values=(linha['nome'] or linha['login'], linha['login'],
+                                       GPRINT_PERFIS[linha['perfil']], situacao,
+                                       'Disponível' if linha['perfil'] == 'admin' else
+                                       'Pasta criada' if linha['troca_pessoal'] else 'A habilitar'))
+        self.horario.set(horario)
+
+    def _selecionar(self, _event=None):
+        selecao = self.tabela.selection()
+        if selecao:
+            linha = self.contas[selecao[0]]
+            self.login.set(linha['login'])
+            self.perfil.set(GPRINT_PERFIS[linha['perfil']])
+            self.ativo.set(bool(linha['ativo']))
+
+    def _excluir(self):
+        if not self.app.permitir_trabalho():
+            return
+        selecao = self.tabela.selection()
+        if not selecao or selecao[0] == self.app.conta.login:
+            messagebox.showinfo('GPrint - Excluir conta', 'Selecione uma conta de operador.', parent=self)
+            return
+        login = selecao[0]
+        nome = self.contas[login]['nome'] or login
+        if not messagebox.askyesno('GPrint - Excluir conta',
+                f'Excluir a conta de {nome} (@{login})?\n\n'
+                'O acesso será revogado e o login continuará associado ao histórico de produção.',
+                parent=self, default='no'):
+            return
+        if not self.app.permitir_trabalho():
+            return
+        try:
+            self.app.acessos.excluir(self.app.conta, login)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Excluir conta', str(erro), parent=self)
+            return
+        self.login.set('')
+        self.perfil.set(GPRINT_PERFIS['impressao'])
+        self.ativo.set(True)
+        self.atualizar()
+
+    def _habilitar_troca(self):
+        if not self.app.permitir_trabalho():
+            return
+        selecao = self.tabela.selection()
+        if not selecao or selecao[0] == self.app.conta.login:
+            messagebox.showinfo('GPrint - Troca de senha', 'Selecione um operador na lista.', parent=self)
+            return
+        try:
+            pasta = self.app.acessos.preparar_troca_senha(self.app.conta, selecao[0])
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Troca de senha', str(erro), parent=self)
+            return
+        self.atualizar()
+        messagebox.showinfo('GPrint - Troca de senha',
+            'Dê permissão de modificação nesta pasta somente à conta Windows do operador e ao administrador:\n\n'
+            f'{pasta}', parent=self)
+
+    def _salvar(self, criar=False, redefinir=False):
+        if not self.app.permitir_trabalho():
+            return
+        try:
+            if criar:
+                login, ativo = self.login.get(), self.ativo.get()
+                perfil = next((k for k, v in GPRINT_PERFIS.items() if v == self.perfil.get()), '')
+            else:
+                selecao = self.tabela.selection()
+                if not selecao or selecao[0] == self.app.conta.login:
+                    raise ValueError('Selecione uma conta de operador na tabela.')
+                login = selecao[0]
+                if redefinir:
+                    perfil, ativo = self.contas[login]['perfil'], self.contas[login]['ativo']
+                else:
+                    perfil = next((k for k, v in GPRINT_PERFIS.items() if v == self.perfil.get()), '')
+                    ativo = self.ativo.get()
+            senha = None
+            if criar or redefinir:
+                senha = gprint_solicitar_nova_senha(self, f'GPrint - Senha de {login}')
+                if senha is None or not self.app.permitir_trabalho():
+                    return
+            self.app.acessos.salvar(self.app.conta, login, perfil, ativo, senha, criar=criar)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Acessos', str(erro), parent=self)
+            return
+        self.atualizar()
+
+        if redefinir:
+            messagebox.showinfo('GPrint - Acessos', f'Senha de {login} redefinida.', parent=self)
+
+    def _salvar_horario(self):
+        if not self.app.permitir_trabalho():
+            return
+        try:
+            hora = self.horario.get().strip()
+            self.app.acessos.salvar_horario(self.app.conta, hora)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Sessão', str(erro), parent=self)
+            return
+        self.app.atualizar_horario_saida(hora)
+        messagebox.showinfo('GPrint - Sessão', 'Horário salvo para as estações.', parent=self)
+
+
+def gprint_configurar_admin(root, acessos):
+    login = simpledialog.askstring('GPrint - Administrador inicial', 'Seu login', parent=root)
+    if not login:
+        return
+    try:
+        senha = gprint_solicitar_nova_senha(root, 'GPrint - Administrador inicial', perfil='admin')
+        if senha is None:
+            return
+        acessos.criar_primeiro_admin(login, senha)
+    except (ValueError, OSError, sqlite3.Error) as erro:
+        messagebox.showerror('GPrint - Administrador inicial', str(erro), parent=root)
+        return
+    messagebox.showinfo('GPrint - Administrador inicial',
+                        'Conta criada. Abra o GPrint normalmente para entrar.', parent=root)
+
+
+def gprint_chave_nome_login(nome):
+    texto = unicodedata.normalize('NFKD', nome).casefold()
+    return ''.join(letra for letra in texto if not unicodedata.combining(letra)).strip()
+
+
+def gprint_opcoes_login(registros):
+    contagem = {}
+    for nome, _ in registros:
+        chave = gprint_chave_nome_login(nome)
+        contagem[chave] = contagem.get(chave, 0) + 1
+    return {
+        nome if contagem[gprint_chave_nome_login(nome)] == 1 else f'{nome} · @{login}': login
+        for nome, login in registros
+    }
+
+
+def gprint_buscar_login(usuarios, prefixo):
+    inicio = gprint_chave_nome_login(prefixo)
+    if not inicio:
+        return None
+    return next((rotulo for rotulo, usuario in usuarios.items()
+                 if gprint_chave_nome_login(rotulo).startswith(inicio) or usuario.startswith(inicio)), None)
+
+
+def gprint_mostrar_login(root, acessos, estilo):
+    root.title('GPrint')
+    largura, altura = 440, 300
+    x = max(0, (root.winfo_screenwidth() - largura) // 2)
+    y = max(0, (root.winfo_screenheight() - altura) // 2)
+    root.geometry(f'{largura}x{altura}+{x}+{y}')
+    root.resizable(False, False)
+    painel = ttk.Frame(root, padding=22)
+    painel.pack(fill='both', expand=True)
+    painel.columnconfigure(0, weight=1)
+    login, senha, estado = tk.StringVar(), tk.StringVar(), tk.StringVar()
+    ttk.Label(painel, text='Entrar no GPrint', font=('Segoe UI', 17, 'bold')).grid(sticky='w')
+    ttk.Label(painel, text='Usuário').grid(sticky='w', pady=(12, 0))
+    linha_usuario = ttk.Frame(painel)
+    linha_usuario.grid(sticky='ew')
+    linha_usuario.columnconfigure(0, weight=1)
+    campo = ttk.Combobox(linha_usuario, textvariable=login, state='disabled')
+    campo.grid(row=0, column=0, sticky='ew', padx=(0, 7))
+    ttk.Label(painel, text='Senha').grid(sticky='w', pady=(8, 0))
+    campo_senha = ttk.Entry(painel, textvariable=senha, show='*')
+    campo_senha.grid(sticky='ew')
+    respostas = queue.SimpleQueue()
+    usuarios = {}
+    nomes_usuarios = {}
+    prefixo = ''
+    ultima_tecla = 0
+    aguardando = False
+
+    def verificar():
+        nonlocal aguardando, usuarios, nomes_usuarios
+        try:
+            tipo, dados, erro = respostas.get_nowait()
+        except queue.Empty:
+            root.after(100, verificar)
+            return
+        aguardando = False
+        atualizar.configure(state='normal')
+        if tipo == 'usuarios':
+            anterior = login.get()
+            usuarios = gprint_opcoes_login(dados or [])
+            nomes_usuarios = {usuario: nome for nome, usuario in dados or []}
+            campo.configure(values=list(usuarios), state='readonly' if usuarios else 'disabled')
+            login.set(anterior if anterior in usuarios else next(iter(usuarios)) if len(usuarios) == 1 else '')
+            if usuarios:
+                estado.set('')
+                (campo_senha if login.get() else campo).focus_set()
+            else:
+                estado.set(erro or 'Nenhuma conta ativa com senha cadastrada.')
+            botao.configure(state='normal' if usuarios else 'disabled')
+            return
+        if erro:
+            estado.set(erro)
+            campo.configure(state='readonly')
+            botao.configure(state='normal')
+            campo_senha.focus_set()
+            return
+        # O ttkbootstrap ainda pode atualizar o Combobox em trocas de tema.
+        # Mantém o widget fora da tela até o encerramento da janela.
+        usuarios.clear()
+        login.set('')
+        campo.configure(values=())
+        painel.pack_forget()
+        root.resizable(True, True)
+        conta, horario = dados
+        Application(root, conta, acessos, horario, estilo, nomes_usuarios)
+
+    def executar(tipo, operacao, mensagem):
+        nonlocal aguardando
+        if aguardando:
+            return
+        aguardando = True
+        botao.configure(state='disabled')
+        campo.configure(state='disabled')
+        atualizar.configure(state='disabled')
+        estado.set(mensagem)
+
+        def tarefa():
+            try:
+                respostas.put((tipo, operacao(), None))
+            except ValueError as erro:
+                time.sleep(1)
+                respostas.put((tipo, None, str(erro)))
+            except (OSError, sqlite3.Error):
+                logging.exception('Não foi possível consultar a base de acessos.')
+                respostas.put((tipo, None, 'Cadastro de acessos indisponível. Verifique a rede.'))
+
+        threading.Thread(target=tarefa, daemon=True).start()
+        root.after(100, verificar)
+
+    def carregar_usuarios():
+        executar('usuarios', acessos.listar_logins, 'Carregando usuários…')
+
+    def buscar_por_letras(evento):
+        nonlocal prefixo, ultima_tecla
+        letra = evento.char
+        if aguardando or evento.state & 0x000C or not letra or not letra.isprintable():
+            return
+        agora = time.monotonic()
+        prefixo = prefixo + letra if agora - ultima_tecla < 0.9 else letra
+        ultima_tecla = agora
+        rotulo = gprint_buscar_login(usuarios, prefixo)
+        if rotulo is None and prefixo != letra:
+            prefixo = letra
+            rotulo = gprint_buscar_login(usuarios, letra)
+        if rotulo is not None:
+            login.set(rotulo)
+        return 'break'
+
+    def entrar(_evento=None):
+        if aguardando:
+            return
+        usuario, credencial = usuarios.get(login.get()), senha.get()
+        senha.set('')
+        if not usuario or not credencial:
+            estado.set('Selecione o usuário e informe a senha.')
+            return
+        executar('login', lambda: acessos.autenticar(usuario, credencial), 'Validando acesso…')
+
+    atualizar = ttk.Button(linha_usuario, text='Atualizar lista', command=carregar_usuarios,
+                            bootstyle='secondary-outline')
+    atualizar.grid(row=0, column=1, sticky='e')
+    botao = ttk.Button(painel, text='Entrar', bootstyle=PRIMARY, command=entrar)
+    botao.grid(sticky='ew', pady=(14, 6))
+    ttk.Label(painel, textvariable=estado, wraplength=385).grid(sticky='w')
+    campo.bind('<KeyPress>', buscar_por_letras)
+    campo.bind('<Return>', lambda _evento: campo_senha.focus_set())
+    campo_senha.bind('<Return>', entrar)
+    root.deiconify()
+    carregar_usuarios()
 
 
 class ConfigTab(ttk.Frame):
@@ -2071,71 +2745,27 @@ class ConfigTab(ttk.Frame):
         self._admin_liberado = False
         self._cadastro_widget = None
         self._widgets_cadastros = []
-        self._criar_configuracoes_internas()
-        self.setup_ui()
-
-    def _criar_configuracoes_internas(self):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
-        self.abas_config = ttk.Notebook(self)
-        self.abas_config.grid(row=0, column=0, sticky='nsew')
-        self.tab_preferencias = ttk.Frame(self.abas_config)
-        self.tab_administracao = ttk.Frame(self.abas_config)
-        self.abas_config.add(self.tab_preferencias, text='Preferências pessoais')
-        self.abas_config.add(self.tab_administracao, text='Administração central (restrito)')
 
-        self.tab_administracao.columnconfigure(0, weight=1)
-        self.tab_administracao.rowconfigure(0, weight=1)
-        self._bloqueio_admin = ttk.Frame(self.tab_administracao, padding=22)
-        self._bloqueio_admin.grid(row=0, column=0, sticky='nsew')
-        ttk.Label(self._bloqueio_admin, text='Administração central',
-                  font=('Segoe UI', 15, 'bold')).pack(anchor='w')
-        ttk.Label(self._bloqueio_admin, text='Equipamentos, filas, operadores, setores e pastas de clientes.',
-                  wraplength=600).pack(anchor='w', pady=(8, 12))
-        ttk.Button(self._bloqueio_admin, text='Desbloquear cadastros',
-                   command=self.solicitar_acesso_administrativo, bootstyle=PRIMARY).pack(anchor='w')
-        self.abas_config.bind('<<NotebookTabChanged>>', self._ao_mudar_configuracao)
-
-    def _ao_mudar_configuracao(self, _event=None):
-        if self.abas_config.select() != str(self.tab_administracao):
-            self.bloquear_cadastro()
-
-    def mostrar_equipamentos(self):
-        self.abas_config.select(self.tab_administracao)
-        self.solicitar_acesso_administrativo()
-
-    def solicitar_acesso_administrativo(self):
-        if self._admin_liberado or self.abas_config.select() != str(self.tab_administracao):
-            return
-        senha_configurada = GPRINT_SENHA_ADMIN_EQUIPAMENTOS
-        if not senha_configurada.strip():
-            messagebox.showwarning('GPrint - Cadastro restrito',
-                                   'Configure a senha administrativa.', parent=self)
-            return
-        senha = simpledialog.askstring('GPrint - Acesso administrativo',
-                                       'Informe a senha da administração central:', show='*', parent=self)
-        if senha is None:
-            return
-        if not hmac.compare_digest(senha.encode('utf-8'), senha_configurada.encode('utf-8')):
-            messagebox.showerror('GPrint - Acesso negado', 'Senha incorreta.', parent=self)
+    def abrir(self):
+        if not self.app.conta.admin or not self.app.permitir_trabalho() or self._admin_liberado:
             return
         self._admin_liberado = True
-        self._bloqueio_admin.grid_remove()
-        painel = self._cadastro_widget = ttk.Frame(self.tab_administracao, padding=10)
+        if self._cadastro_widget is not None:
+            self._cadastro_widget.grid()
+            return
+        painel = self._cadastro_widget = ttk.Frame(self, padding=10)
         painel.grid(row=0, column=0, sticky='nsew')
         painel.columnconfigure(0, weight=1)
-        painel.rowconfigure(1, weight=1)
-        barra = ttk.Frame(painel)
-        barra.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-        ttk.Label(barra, text='Alterações compartilhadas entre as estações').pack(side='left')
-        ttk.Button(barra, text='Bloquear cadastros', command=self.bloquear_cadastro,
-                   bootstyle=WARNING).pack(side='right')
+        painel.rowconfigure(0, weight=1)
         abas = ttk.Notebook(painel)
-        abas.grid(row=1, column=0, sticky='nsew')
+        abas.grid(row=0, column=0, sticky='nsew')
         secoes = {}
         for titulo, classe in (
             ('Equipamentos e filas', GPrintCadastroEquipamentosTab),
-            ('Operadores do Refazer', GPrintCadastroOperadoresTab),
+            ('Usuários e sessão', GPrintCadastroContasTab),
+            ('Limites do Miolo', GPrintMontagensTab),
             ('Setores do Refazer', GPrintCadastroSetoresTab),
             ('Pastas de clientes', GPrintCadastroPastasRefazerTab),
             ('Banco de dados', GPrintBancoAdministrativoTab),
@@ -2164,24 +2794,26 @@ class ConfigTab(ttk.Frame):
             widget.atualizar()
         self.app.atualizar_listas_equipamentos()
         self.app.aba_refazer.atualizar_destinos_refazer()
-        self.app.aba_refazer.atualizar_operadores_refazer()
         self.app.aba_refazer.atualizar_setores_refazer()
         self.app.aba_refazer.carregar_clientes(recarregar=True)
 
     def bloquear_cadastro(self):
         self._admin_liberado = False
-        self._widgets_cadastros.clear()
         if self._cadastro_widget is not None:
-            self._cadastro_widget.destroy()
-            self._cadastro_widget = None
-        self._bloqueio_admin.grid()
+            # Mantém os seletores válidos para as futuras trocas de tema.
+            self._cadastro_widget.grid_remove()
+
+class GPrintPreferenciasTab(ttk.Frame):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setup_ui()
 
     def setup_ui(self):
         # Preferencias continuam individuais em cada estacao.
-        self.tab_preferencias.columnconfigure(0, weight=1)
-        self.tab_preferencias.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
 
-        main_frame = ttk.Frame(self.tab_preferencias)
+        main_frame = ttk.Frame(self, padding=12)
         main_frame.grid(row=0, column=0, sticky="nsew")
         main_frame.columnconfigure(0, weight=1)
         main_frame.rowconfigure(0, weight=1)
@@ -2196,7 +2828,7 @@ class ConfigTab(ttk.Frame):
             lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
         )
 
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        area = canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
         canvas.configure(yscrollcommand=scrollbar.set)
 
         canvas.grid(row=0, column=0, sticky="nsew")
@@ -2204,18 +2836,18 @@ class ConfigTab(ttk.Frame):
 
         # Configura o grid interno do scrollable_frame
         scrollable_frame.columnconfigure(0, weight=1)
+        scrollable_frame.columnconfigure(1, weight=0)
 
         # ================= SEÇÃO: Configurações de Miolo =================
         miolo_frame = ttk.LabelFrame(
             scrollable_frame,
-            text="⚙️ Configurações de Miolo",
+            text="Miolo",
             padding=10,
             bootstyle=PRIMARY
         )
-        miolo_frame.grid(row=0, column=0, sticky="ew", pady=5)
         miolo_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(miolo_frame, text="Sangria Padrão (mm):", width=25).grid(row=0, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(miolo_frame, text="Sangria padrão (mm)").grid(row=0, column=0, padx=5, pady=5, sticky="w")
         self.sangria_padrao_var = tk.DoubleVar(value=3.0)
         self.sangria_padrao_spin = ttk.Spinbox(
             miolo_frame,
@@ -2226,26 +2858,17 @@ class ConfigTab(ttk.Frame):
         )
         self.sangria_padrao_spin.grid(row=0, column=1, padx=5, pady=5, sticky="w")
 
-        ttk.Label(miolo_frame, text="Montagens simultâneas:").grid(
-            row=1, column=0, padx=5, pady=5, sticky="w")
-        self.montagens_miolo_var = tk.StringVar()
-        ttk.Label(miolo_frame, textvariable=self.montagens_miolo_var).grid(
-            row=1, column=1, padx=5, pady=5, sticky="w")
-        ttk.Button(miolo_frame, text="Alterar com senha", command=self.alterar_montagens_miolo).grid(
-            row=1, column=2, padx=5, pady=5, sticky="w")
-
         # ================= SEÇÃO: Configurações de Cores =================
         colors_frame = ttk.LabelFrame(
             scrollable_frame,
-            text="🎨 Configurações de Cores",
+            text="Cores da capa",
             padding=10,
             bootstyle=PRIMARY
         )
-        colors_frame.grid(row=1, column=0, sticky="ew", pady=5)
         colors_frame.columnconfigure(1, weight=1)
 
         # Cor Fosco
-        ttk.Label(colors_frame, text="Cor Fosco:", width=20).grid(row=0, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(colors_frame, text="Fosco").grid(row=0, column=0, padx=5, pady=5, sticky="w")
         self.cor_fosco_btn = ttk.Button(
             colors_frame, text="Selecionar",
             command=lambda: self.selecionar_cor('cor_fosco'),
@@ -2256,7 +2879,7 @@ class ConfigTab(ttk.Frame):
         self.cor_fosco_preview.grid(row=0, column=2, padx=5, pady=5)
 
         # Cor Brilho
-        ttk.Label(colors_frame, text="Cor Brilho:", width=20).grid(row=1, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(colors_frame, text="Brilho").grid(row=1, column=0, padx=5, pady=5, sticky="w")
         self.cor_brilho_btn = ttk.Button(
             colors_frame, text="Selecionar",
             command=lambda: self.selecionar_cor('cor_brilho'),
@@ -2269,18 +2892,17 @@ class ConfigTab(ttk.Frame):
         # ================= SEÇÃO: Configurações de Fonte =================
         font_frame = ttk.LabelFrame(
             scrollable_frame,
-            text="🔤 Configurações de Fonte",
+            text="Fonte da identificação",
             padding=10,
             bootstyle=PRIMARY
         )
-        font_frame.grid(row=2, column=0, sticky="ew", pady=5)
         font_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(font_frame, text="Nome da Fonte:", width=20).grid(row=0, column=0, padx=5, pady=5, sticky="w")
-        self.fonte_entry = ttk.Entry(font_frame, bootstyle=PRIMARY)
+        ttk.Label(font_frame, text="Nome da fonte").grid(row=0, column=0, padx=5, pady=5, sticky="w")
+        self.fonte_entry = ttk.Entry(font_frame, width=12, bootstyle=PRIMARY)
         self.fonte_entry.grid(row=0, column=1, padx=5, pady=5, sticky="ew")
 
-        ttk.Label(font_frame, text="Tamanho da Fonte:", width=20).grid(row=1, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(font_frame, text="Tamanho da fonte").grid(row=1, column=0, padx=5, pady=5, sticky="w")
         self.tamanho_fonte_spin = ttk.Spinbox(
             font_frame, from_=6, to=24, increment=1,
             bootstyle=PRIMARY
@@ -2290,50 +2912,59 @@ class ConfigTab(ttk.Frame):
         # ================= SEÇÃO: Configurações de Deslocamento =================
         offset_frame = ttk.LabelFrame(
             scrollable_frame,
-            text="📐 Configurações de Deslocamento",
+            text="Posição da identificação",
             padding=10,
             bootstyle=PRIMARY
         )
-        offset_frame.grid(row=3, column=0, sticky="ew", pady=5)
         offset_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(offset_frame, text="Deslocamento Padrão (Y):", width=25).grid(row=0, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(offset_frame, text="Padrão (Y)").grid(row=0, column=0, padx=5, pady=5, sticky="w")
         self.deslocamento_padrao_spin = ttk.Spinbox(
             offset_frame, from_=-100, to=100, increment=1,
             bootstyle=PRIMARY
         )
         self.deslocamento_padrao_spin.grid(row=0, column=1, padx=5, pady=5, sticky="w")
 
-        ttk.Label(offset_frame, text="Deslocamento 28x56 (Y):", width=25).grid(row=1, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(offset_frame, text="Formato 28 × 56 (Y)").grid(row=1, column=0, padx=5, pady=5, sticky="w")
         self.deslocamento_capa_spin = ttk.Spinbox(
             offset_frame, from_=-100, to=100, increment=1,
             bootstyle=PRIMARY
         )
         self.deslocamento_capa_spin.grid(row=1, column=1, padx=5, pady=5, sticky="w")
 
-        ttk.Label(offset_frame, text="Deslocamento X:", width=25).grid(row=2, column=0, padx=5, pady=5, sticky="w")
+        ttk.Label(offset_frame, text="Horizontal (X)").grid(row=2, column=0, padx=5, pady=5, sticky="w")
         self.deslocamento_x_spin = ttk.Spinbox(
             offset_frame, from_=0, to=500, increment=1,
             bootstyle=PRIMARY
         )
         self.deslocamento_x_spin.grid(row=2, column=1, padx=5, pady=5, sticky="w")
 
-        # ================= BOTÕES DE AÇÃO =================
-        btn_frame = ttk.Frame(scrollable_frame)
-        btn_frame.grid(row=4, column=0, sticky="ew", pady=10)
-        btn_frame.columnconfigure(0, weight=1)
+        cartoes = (miolo_frame, colors_frame, font_frame, offset_frame)
+        lado_a_lado = None
 
-        ttk.Button(
-            btn_frame, text="💾 Salvar Configurações",
-            command=self.salvar_configuracoes,
-            bootstyle=SUCCESS, width=20
-        ).pack(side=tk.LEFT, padx=5)
+        def ajustar_largura(evento):
+            nonlocal lado_a_lado
+            canvas.itemconfigure(area, width=evento.width)
+            duas_colunas = evento.width >= 710
+            if duas_colunas == lado_a_lado:
+                return
+            lado_a_lado = duas_colunas
+            scrollable_frame.columnconfigure(1, weight=int(duas_colunas))
+            for indice, cartao in enumerate(cartoes):
+                linha, coluna = divmod(indice, 2) if duas_colunas else (indice, 0)
+                cartao.grid(row=linha, column=coluna, sticky='nsew', pady=(0, 8),
+                            padx=(0, 8) if duas_colunas and coluna == 0 else 0)
 
-        ttk.Button(
-            btn_frame, text="🔄 Restaurar Padrões",
-            command=self.restaurar_padroes,
-            bootstyle=WARNING, width=20
-        ).pack(side=tk.LEFT, padx=5)
+        for indice, cartao in enumerate(cartoes):
+            cartao.grid(row=indice, column=0, sticky='ew', pady=(0, 8))
+        canvas.bind('<Configure>', ajustar_largura)
+
+        botoes = ttk.Frame(main_frame)
+        botoes.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(10, 0))
+        ttk.Button(botoes, text='Salvar preferências', command=self.salvar_configuracoes,
+                   bootstyle=SUCCESS).pack(side='right')
+        ttk.Button(botoes, text='Restaurar padrões', command=self.restaurar_padroes,
+                   bootstyle='secondary-outline').pack(side='right', padx=(0, 8))
 
         # Carrega as configurações salvas
         self.carregar_configuracoes()
@@ -2348,8 +2979,6 @@ class ConfigTab(ttk.Frame):
     def carregar_configuracoes(self):
         global CONFIG
         
-        self.montagens_miolo_var.set(str(obter_montagens_simultaneas_miolo()))
-
         # Cores
         self.atualizar_preview_cor('cor_fosco', CONFIG['cor_fosco'])
         self.atualizar_preview_cor('cor_brilho', CONFIG['cor_brilho'])
@@ -2429,32 +3058,6 @@ class ConfigTab(ttk.Frame):
                 
         except ValueError as e:
             messagebox.showerror("Erro", f"Valor inválido: {e}")   
-    def alterar_montagens_miolo(self):
-        senha_configurada = GPRINT_SENHA_ADMIN_EQUIPAMENTOS
-        if not senha_configurada.strip():
-            messagebox.showwarning("GPrint - Miolo", "Configure a senha administrativa.", parent=self)
-            return
-        senha = simpledialog.askstring(
-            "GPrint - Acesso administrativo", "Informe a senha para alterar as montagens simultâneas.",
-            show="*", parent=self)
-        if senha is None:
-            return
-        if not hmac.compare_digest(senha.encode("utf-8"), senha_configurada.encode("utf-8")):
-            messagebox.showerror("GPrint - Acesso negado", "Senha incorreta.", parent=self)
-            return
-        quantidade = simpledialog.askinteger(
-            "Montagens simultâneas", "Quantos PDFs de miolo podem ser montados ao mesmo tempo?",
-            initialvalue=obter_montagens_simultaneas_miolo(), minvalue=1,
-            maxvalue=MAX_MONTAGENS_SIMULTANEAS_MIOLO, parent=self)
-        if quantidade is None:
-            return
-        novas_preferencias = dict(CONFIG, montagens_simultaneas_miolo=quantidade)
-        if salvar_configuracoes(novas_preferencias):
-            CONFIG.update(novas_preferencias)
-            self.montagens_miolo_var.set(str(quantidade))
-        else:
-            messagebox.showerror("GPrint - Miolo", "Não foi possível salvar a preferência.", parent=self)
-
     def restaurar_padroes(self):
         global CONFIG
         
@@ -2467,6 +3070,78 @@ class ConfigTab(ttk.Frame):
             self.carregar_configuracoes()
             salvar_configuracoes(CONFIG)
             messagebox.showinfo("Sucesso", "Configurações padrão restauradas!")           
+
+
+class GPrintMontagensTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, padding=18)
+        self.app = app
+        self.logins = {}
+        self.usuario = tk.StringVar()
+        self.max_txt = tk.StringVar()
+        self.montagens = tk.StringVar()
+        ttk.Label(self, text='Limites do Miolo por usuário', font=('Segoe UI', 14, 'bold')).grid(
+            row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
+        ttk.Label(self, text='Usuário').grid(row=1, column=0, sticky='w')
+        self.seletor = ttk.Combobox(self, textvariable=self.usuario, state='readonly', width=30,
+                                     postcommand=self.atualizar)
+        self.seletor.grid(row=1, column=1, sticky='ew', padx=(12, 0), pady=4)
+        self.seletor.bind('<<ComboboxSelected>>', self._carregar)
+        for linha, texto, variavel in (
+            (2, 'Arquivos TXT por lote', self.max_txt),
+            (3, 'Montagens simultâneas', self.montagens),
+        ):
+            ttk.Label(self, text=texto).grid(row=linha, column=0, sticky='w')
+            ttk.Entry(self, textvariable=variavel, width=12).grid(
+                row=linha, column=1, sticky='w', padx=(12, 0), pady=4)
+        ttk.Label(self, text=f'Use 0 para liberar qualquer quantidade de TXTs. '
+                             f'As montagens vão de 1 a {MAX_MONTAGENS_SIMULTANEAS_MIOLO}.',
+                  wraplength=420).grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 12))
+        ttk.Button(self, text='Salvar limites', command=self._salvar).grid(row=5, column=0, sticky='w')
+
+    def atualizar(self):
+        try:
+            contas, _ = self.app.acessos.listar(self.app.conta)
+        except (OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Limites do Miolo', str(erro), parent=self)
+            return
+        self.logins = {f"{linha['nome']} ({linha['login']})" if linha['nome'] else linha['login']: linha['login']
+                       for linha in contas}
+        self.seletor.configure(values=sorted(self.logins, key=gprint_chave_nome_login))
+        if self.usuario.get() not in self.logins:
+            self.usuario.set(next((nome for nome, login in self.logins.items() if login == self.app.conta.login), ''))
+        self._carregar()
+
+    def _carregar(self, evento=None):
+        login = self.logins.get(self.usuario.get())
+        if login is None:
+            return
+        try:
+            max_txt, montagens = self.app.acessos.ler_limites_miolo(self.app.conta, login)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            self.max_txt.set('')
+            self.montagens.set('')
+            messagebox.showerror('GPrint - Limites do Miolo', str(erro), parent=self)
+            return
+        self.max_txt.set(str(max_txt))
+        self.montagens.set(str(montagens))
+
+    def _salvar(self):
+        login = self.logins.get(self.usuario.get())
+        if login is None or not self.app.permitir_trabalho():
+            return
+        try:
+            try:
+                limites = int(self.max_txt.get()), int(self.montagens.get())
+            except ValueError as erro:
+                raise ValueError('Preencha os dois limites com números inteiros.') from erro
+            self.app.acessos.salvar_limites_miolo(self.app.conta, login, *limites)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Limites do Miolo', str(erro), parent=self)
+            return
+        messagebox.showinfo('GPrint - Limites do Miolo', f'Limites salvos para {login}.', parent=self)
+
+
 def gprint_enviar_pdf_lpr(log, caminho_arquivo, ip, formato, job_name, copia_numero=1, total_copias=1):
     arquivo_temp = None
     try:
@@ -2531,7 +3206,7 @@ def gprint_registrar_pendencias_lpr(emitir_log, caminho, etapa, itens):
     emitir_log(f"Relatório de envio LPR: {caminho}")
     return True
 
-def gprint_exportar_txt_pendentes(itens, subpasta, sessao, titulo, parent, emitir_log):
+def gprint_exportar_txt_pendentes(itens, subpasta, sessao, titulo, parent, emitir_log, *, notificar=True):
     por_txt = {}
     for processo, quantidade in itens:
         linha = processo['LINHA_ORIGINAL']
@@ -2563,10 +3238,12 @@ def gprint_exportar_txt_pendentes(itens, subpasta, sessao, titulo, parent, emiti
         else:
             salvos.append(destino)
             emitir_log(f"TXT de miolo exportado: {destino}")
-    if salvos:
+    if salvos and notificar:
         messagebox.showinfo(titulo, "\n".join(salvos), parent=parent)
     if falhas:
-        messagebox.showerror("GPrint - Falha na exportação", "\n".join(falhas), parent=parent)
+        emitir_log("Falha na exportação: " + "\n".join(falhas))
+        if notificar:
+            messagebox.showerror("GPrint - Falha na exportação", "\n".join(falhas), parent=parent)
 
 def gprint_montar_item_miolo(processo, pasta_temporaria, sangria_mm, comprimir):
     """Monta um PDF em pasta exclusiva, sem acessar Tkinter ou a impressora."""
@@ -2620,6 +3297,7 @@ class MioloTab(ttk.Frame):
         self.processos = []
         self.arquivos_txt = []  # arquivos selecionados para a proxima execucao
         self.processando = False
+        self.finalizando = False
         self.thread = None
         self.cancelamento = threading.Event()
         self.log_queue = queue.Queue()
@@ -2900,6 +3578,8 @@ class MioloTab(ttk.Frame):
             logging.info(mensagem)
 
     def iniciar_processamento(self):
+        if self.finalizando or not self.app.permitir_trabalho():
+            return
         equipamento = getattr(self, 'equipamentos_disponiveis', {}).get(self.impressora_var.get())
         if not equipamento:
             messagebox.showwarning('GPrint - Miolo', 'Selecione um equipamento de Miolo cadastrado em Configuracoes > Equipamentos.')
@@ -2910,11 +3590,18 @@ class MioloTab(ttk.Frame):
         if self.processando:
             return
 
+        try:
+            max_txt, montagens = self.app.acessos.ler_limites_miolo(self.app.conta)
+            self._validar_total_txt_miolo(len(self.arquivos_txt), max_txt)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Miolo', str(erro), parent=self)
+            return
+
         # Captura os valores de Tkinter antes de iniciar o trabalho em segundo plano.
         self.equipamento_execucao = equipamento.copy()
         opcoes = {
             'sangria': obter_sangria_padrao_miolo(),
-            'paralelo': obter_montagens_simultaneas_miolo(),
+            'paralelo': montagens,
             'comprimir': self.comprimir_pdf_var.get(),
             'automatico': self.impressao_auto_var.get(),
             'uma_copia': self.enviar_uma_copia_var.get(),
@@ -2963,7 +3650,7 @@ class MioloTab(ttk.Frame):
             f"Início: {d['inicio']:%d/%m/%Y %H:%M:%S}",
             f"Término: {d['fim']:%d/%m/%Y %H:%M:%S}",
             f"Tempo total: {horas:02d}:{minutos:02d}:{segundos:02d}",
-            f"Operador Windows: {d['usuario']}",
+            f"Usuário GPrint: {d['usuario']}",
             f"Equipamento: {d['maquina']} | IP: {d['ip']}",
             f"Modo: {'Envio automático' if d['automatico'] else 'Salvar cópias, sem envio'}",
             f"Apenas uma cópia: {'Sim' if d['uma_copia'] else 'Não'} | Sangria: {d['sangria']:g} mm",
@@ -3062,7 +3749,7 @@ class MioloTab(ttk.Frame):
         try:
             usuario = os.getlogin()
         except:
-            usuario = os.environ.get('USERNAME', 'desconhecido')
+            usuario = self.app.conta.login
 
         self.log(f"\n{'='*50}", "INFO")
         self.log(f"🚀 INICIANDO PROCESSAMENTO", "INFO")
@@ -3201,6 +3888,7 @@ class MioloTab(ttk.Frame):
                 
                     copias_a_conferir = 0
                     # Loop de envios (ou salvamentos)
+                    cliente_envio = gprint_identificar_cliente(p['IDENTIFIC'], p['CAMINHO'], lote)
                     for envio_idx in range(qtd_envios):
                         copia_num = envio_idx + 1
 
@@ -3270,6 +3958,7 @@ class MioloTab(ttk.Frame):
                         dados_log = {
                             'lote': lote,
                             'pilha': pilha,
+                            'cliente': cliente_envio,
                             'arquivo': os.path.basename(output_path),
                             'maquina': impressora_selecionada,
                             'ip': ip_extraido,
@@ -3390,6 +4079,13 @@ class MioloTab(ttk.Frame):
         self.progress_label.config(text=f"{feitos}/{total}")
 
     def _finalizar_miolo(self, dados, pendentes, erro=None):
+        self.finalizando = True
+        try:
+            self._mostrar_resultado_miolo(dados, pendentes, erro)
+        finally:
+            self.finalizando = False
+
+    def _mostrar_resultado_miolo(self, dados, pendentes, erro):
         self.indicadores_miolo.finalizar()
         self.btn_processar.config(state='normal', text='▶ Processar e Enviar')
         self.btn_select.config(state='normal')
@@ -3397,7 +4093,8 @@ class MioloTab(ttk.Frame):
         self.processando = False
         if erro is not None:
             self.status_var.set("Falha no processamento do miolo")
-            messagebox.showerror("GPrint - Miolo", erro, parent=self)
+            if self.app.permitir_trabalho():
+                messagebox.showerror("GPrint - Miolo", erro, parent=self)
             return
 
         resumo, situacao = self._gerar_resumo_final_miolo(dados)
@@ -3413,7 +4110,7 @@ class MioloTab(ttk.Frame):
             # O botão Processar também retoma apenas as linhas restantes nesta sessão.
             self.processos = pendentes
             self._atualizar_lista_miolo()
-            if messagebox.askyesno(
+            if not self.app.permitir_trabalho() or messagebox.askyesno(
                 "GPrint - Miolo cancelado",
                 f"Restam {len(pendentes)} linha(s) na fila. Deseja exportar os TXTs para a pasta cancelados?",
                 parent=self,
@@ -3421,7 +4118,8 @@ class MioloTab(ttk.Frame):
                 self._exportar_miolo_cancelado(pendentes, sessao)
 
         exibir = messagebox.showwarning if dados['cancelado'] or dados['falhas'] else messagebox.showinfo
-        exibir(f'GPrint - Miolo: {situacao}', resumo, parent=self)
+        if self.app.permitir_trabalho():
+            exibir(f'GPrint - Miolo: {situacao}', resumo, parent=self)
 
         itens_lpr = dados['pendencias_lpr']
         if itens_lpr:
@@ -3433,10 +4131,10 @@ class MioloTab(ttk.Frame):
                 f"{len(itens_lpr) - reenviaveis} envio(s) precisam de conferência por causa de timeout.\n\n"
                 + (f"Detalhes: {relatorio}" if gravado else "Falha ao salvar os detalhes. Consulte o log.")
             )
-            if reenviaveis and messagebox.askyesno(
+            if reenviaveis and self.app.permitir_trabalho() and messagebox.askyesno(
                 "GPrint - Reenviar miolos?", mensagem + "\n\nDeseja reenviar agora os envios com erro?",
                 parent=self,
-            ):
+            ) and self.app.permitir_trabalho():
                 self.cancelamento.clear()
                 self.processando = True
                 self.btn_processar.config(state='disabled')
@@ -3484,6 +4182,13 @@ class MioloTab(ttk.Frame):
             self.after(0, self._finalizar_reenvio_miolo, itens, sessao, aceitos)
 
     def _finalizar_reenvio_miolo(self, itens, sessao, aceitos):
+        self.finalizando = True
+        try:
+            self._mostrar_resultado_reenvio_miolo(itens, sessao, aceitos)
+        finally:
+            self.finalizando = False
+
+    def _mostrar_resultado_reenvio_miolo(self, itens, sessao, aceitos):
         self.processando = False
         self.btn_processar.config(state='normal')
         self.btn_select.config(state='normal')
@@ -3491,7 +4196,8 @@ class MioloTab(ttk.Frame):
         restantes = sum(item['situacao'] != 'aceito' for item in itens)
         self.status_var.set(f"Reenvio LPR: {aceitos} aceito(s) | {restantes} pendente(s)")
         self._exportar_pendencias_lpr(itens, sessao)
-        messagebox.showinfo("GPrint - Reenvio concluído", self.status_var.get(), parent=self)
+        if self.app.permitir_trabalho():
+            messagebox.showinfo("GPrint - Reenvio concluído", self.status_var.get(), parent=self)
 
     def _exportar_pendencias_lpr(self, itens, sessao):
         por_destino = {'reenvio_lpr': {}, 'conferir_lpr': {}}
@@ -3518,10 +4224,10 @@ class MioloTab(ttk.Frame):
         )
 
     def _exportar_miolo_txt(self, itens, subpasta, sessao, titulo):
-        gprint_exportar_txt_pendentes(itens, subpasta, sessao, titulo, self, self.log)
+        gprint_exportar_txt_pendentes(itens, subpasta, sessao, titulo, self, self.log,
+                                     notificar=self.app.permitir_trabalho())
 
     def selecionar_txt(self):
-        """Seleciona ate MAX_ARQUIVOS_TXT_MIOLO arquivos (0 = ilimitado)."""
         if self.processando:
             messagebox.showwarning("Miolo em processamento", "Aguarde o processamento atual terminar.")
             return
@@ -3531,17 +4237,13 @@ class MioloTab(ttk.Frame):
         )
         if not selecionados:
             return  # Cancelar nao altera a selecao anterior
-        arquivos = list(dict.fromkeys(os.path.normpath(p) for p in selecionados))
-        if MAX_ARQUIVOS_TXT_MIOLO > 0 and len(arquivos) > MAX_ARQUIVOS_TXT_MIOLO:
-            messagebox.showwarning(
-                "Limite de arquivos TXT",
-                f"Selecione no maximo {MAX_ARQUIVOS_TXT_MIOLO} arquivo(s) TXT por vez.\n"
-                f"Voce selecionou {len(arquivos)}.\n\n"
-                "Altere MAX_ARQUIVOS_TXT_MIOLO no inicio do codigo para mudar o limite "
-                "(0 = ilimitado)."
-            )
-            return
-        self.ler_arquivo_txt_miolo(arquivos)
+        self.ler_arquivo_txt_miolo(selecionados)
+
+    @staticmethod
+    def _validar_total_txt_miolo(quantidade, limite):
+        if limite > 0 and quantidade > limite:
+            raise ValueError(f'Seu limite é de {limite} arquivo(s) TXT por lote. '
+                             f'Foram selecionados {quantidade}.')
 
     def ler_arquivo_txt_miolo(self, arquivos=None):
         """Carrega todos os TXT mantendo cada linha vinculada ao seu TXT de origem."""
@@ -3555,8 +4257,8 @@ class MioloTab(ttk.Frame):
             arquivos = list(dict.fromkeys(os.path.normpath(p) for p in arquivos))
             if not arquivos:
                 return False
-            if MAX_ARQUIVOS_TXT_MIOLO > 0 and len(arquivos) > MAX_ARQUIVOS_TXT_MIOLO:
-                raise ValueError(f"O limite atual e de {MAX_ARQUIVOS_TXT_MIOLO} arquivos TXT.")
+            max_txt, _ = self.app.acessos.ler_limites_miolo(self.app.conta)
+            self._validar_total_txt_miolo(len(arquivos), max_txt)
 
             novos_processos = []
             # Somente substitui a fila atual quando TODOS os arquivos forem lidos.
@@ -5063,12 +5765,23 @@ def gprint_aplicar_icone(root):
 
 
 class Application:
-    def __init__(self, root):
+    def __init__(self, root, conta, acessos, horario, estilo, nomes_usuarios=None):
         self.root = root
+        self.conta = conta
+        self.nomes_usuarios = dict(nomes_usuarios or {})
+        self.acessos = acessos
+        self.inicio_sessao = datetime.now()
+        self.atualizar_horario_saida(horario)
+        self.mensagem_sessao = tk.StringVar()
+        self.saida_pendente = None
+        self._consulta_sessao = False
+        self._respostas_sessao = queue.SimpleQueue()
+        self.proxima_consulta_sessao = time.monotonic()
+        self.proxima_tentativa_saida = 0
         self.arquivos_selecionados = []
         self.imprimir_automaticamente = tk.BooleanVar(value=True)
         self.tema_atual = tk.StringVar(value=CONFIG.get('tema', 'darkly'))
-        self.style = Style(theme=self.tema_atual.get())
+        self.style = estilo
         self.repositorio_equipamentos = GPrintEquipamentosRepository()
         self.equipamentos_cache = []
         self.logo_path = r"Q:\___LISTA DE PRIORIDADES\GUILHERME\GPrint.png"
@@ -5083,6 +5796,8 @@ class Application:
         self.root.after(600, self.iniciar_cadastro_equipamentos)
         self.setup_drag_and_drop()
         self.atualizar_log_queue()
+        self.root.protocol('WM_DELETE_WINDOW', lambda: self.solicitar_saida('fechar'))
+        self.root.after(1000, self._monitorar_sessao)
 
         # Caminhos do banco SQLite (mesmo usado pelo Miolo)
         self.log_db_path = GPRINT_BANCO_HISTORICO
@@ -5093,6 +5808,145 @@ class Application:
             target=gprint_verificar_banco_no_inicio,
             args=(self.log_db_path, self.root), daemon=True
         ).start())
+
+    def atualizar_horario_saida(self, horario):
+        self.limite_sessao = gprint_proxima_saida(self.inicio_sessao, horario)
+        if hasattr(self, 'aba_perfil'):
+            self.aba_perfil.atualizar_sessao()
+
+    def permitir_trabalho(self):
+        if self.limite_sessao is not None and datetime.now() >= self.limite_sessao:
+            self.solicitar_saida('login', 'Horário de saída atingido.')
+        return self.saida_pendente is None
+
+    def confirmar_saida(self):
+        if self.saida_pendente:
+            return
+        mensagem = 'Deseja realmente sair da sua conta?'
+        if self._trabalho_ativo():
+            mensagem += '\n\nO GPrint vai aguardar a conclusão dos trabalhos em andamento.'
+        if messagebox.askyesno('GPrint - Sair', mensagem, default=messagebox.NO, parent=self.root):
+            self.solicitar_saida()
+
+    def solicitar_saida(self, acao='login', motivo='Saída solicitada.'):
+        if self.saida_pendente and acao == 'login':
+            return
+        self.saida_pendente = acao
+        self.mensagem_sessao.set(f'{motivo} Aguardando a conclusão dos trabalhos.')
+        self.aviso_saida.pack(side='bottom', fill='x', padx=10, pady=(0, 5), before=self.notebook)
+        self.proxima_tentativa_saida = 0
+
+    def _trabalho_ativo(self):
+        return any((
+            self.processamento_em_andamento,
+            self.aba_miolo.processando, self.aba_miolo.finalizando,
+            self.aba_hotfolder.sending,
+            self.aba_refazer._refazer_em_execucao,
+        ))
+
+    def _verificar_sessao_e_versao(self):
+        conta = self.conta
+        self._consulta_sessao = True
+
+        def consultar():
+            horario = versao = None
+            invalidada = False
+            try:
+                horario = self.acessos.verificar_sessao(conta)
+            except PermissionError:
+                invalidada = True
+            except (OSError, sqlite3.Error):
+                logging.warning('Não foi possível revisar a sessão no cadastro central.', exc_info=True)
+            if getattr(sys, 'frozen', False):
+                try:
+                    versao = gprint_buscar_atualizacao(sys.executable)
+                except OSError:
+                    logging.warning('Não foi possível verificar versões publicadas.', exc_info=True)
+            self._respostas_sessao.put((conta, horario, invalidada, versao))
+
+        threading.Thread(target=consultar, daemon=True).start()
+
+    def _monitorar_sessao(self):
+        try:
+            conta, horario, invalidada, versao = self._respostas_sessao.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self._consulta_sessao = False
+            if conta == self.conta:
+                if invalidada:
+                    self.solicitar_saida('login', 'Seu acesso foi alterado.')
+                elif horario is not None:
+                    self.atualizar_horario_saida(horario)
+            if versao is not None and self.saida_pendente != 'fechar':
+                self.solicitar_saida('fechar', 'Nova versão disponível. Reabra pelo atalho após o fechamento.')
+                # Deixa o aviso visível mesmo quando a estação já está ociosa.
+                self.proxima_tentativa_saida = time.monotonic() + 5
+
+        agora = time.monotonic()
+        self.permitir_trabalho()
+        if self.saida_pendente:
+            if not self._trabalho_ativo() and agora >= self.proxima_tentativa_saida:
+                if self._encerrar_sessao():
+                    return
+        elif agora >= self.proxima_consulta_sessao and not self._consulta_sessao:
+            self.proxima_consulta_sessao = agora + GPRINT_INTERVALO_SESSAO
+            self._verificar_sessao_e_versao()
+        self.root.after(1000, self._monitorar_sessao)
+
+    def _encerrar_sessao(self):
+        if self.saida_pendente == 'login':
+            caminho = Path(sys.executable) if getattr(sys, 'frozen', False) else Path(__file__).absolute()
+            comando = [str(caminho)] if getattr(sys, 'frozen', False) else [sys.executable, str(caminho)]
+            try:
+                subprocess.Popen(comando, cwd=caminho.parent,
+                                 env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
+            except OSError as erro:
+                logging.warning('Não foi possível reabrir o GPrint: %s', erro)
+                self.mensagem_sessao.set('Não foi possível reabrir o GPrint. Nova tentativa em 30 segundos.')
+                self.proxima_tentativa_saida = time.monotonic() + 30
+                return False
+        self.root.destroy()
+        return True
+
+    def alterar_minha_senha(self):
+        if not self.permitir_trabalho():
+            return
+        atual = simpledialog.askstring('GPrint - Alterar senha', 'Senha atual', show='*', parent=self.root)
+        if atual is None:
+            return
+        try:
+            nova = gprint_solicitar_nova_senha(self.root, 'GPrint - Alterar senha', perfil=self.conta.perfil)
+            if nova is None or not self.permitir_trabalho():
+                return
+            self.conta = self.acessos.alterar_senha(self.conta, atual, nova)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Alterar senha', str(erro), parent=self.root)
+            return
+        messagebox.showinfo('GPrint - Alterar senha', 'Senha alterada.', parent=self.root)
+
+    def alterar_meu_nome(self):
+        if not self.permitir_trabalho():
+            return
+        nome = simpledialog.askstring('GPrint - Alterar nome', 'Nome de exibição',
+                                     initialvalue=self.conta.nome or self.conta.login, parent=self.root)
+        if nome is None:
+            return
+        senha = simpledialog.askstring('GPrint - Alterar nome', 'Confirme sua senha atual',
+                                      show='*', parent=self.root)
+        if senha is None or not self.permitir_trabalho():
+            return
+        try:
+            self.conta = self.acessos.alterar_nome(self.conta, senha, nome)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Alterar nome', str(erro), parent=self.root)
+            return
+        self.menu_superior.entryconfigure(self.indice_perfil_menu, label=self.texto_perfil_menu())
+        self.aba_perfil.atualizar_conta_propria()
+        self.aba_refazer.operador_texto.set(self.conta.nome)
+        self.nomes_usuarios[self.conta.login] = self.conta.nome
+        self.aba_historico.atualizar_usuarios()
+        messagebox.showinfo('GPrint - Alterar nome', 'Nome atualizado.', parent=self.root)
 
     # ==================== MÉTODOS DE LOG NO SQLITE ====================
     def _adquirir_trava(self, lock_file, timeout):
@@ -5120,13 +5974,15 @@ class Application:
 
     # ==================== INTERFACE GRÁFICA ====================
     def setup_ui(self):
-        self.root.title("GPrint")
+        self.root.title("GPrint V15")
         self.root.geometry("900x700")
         self.root.minsize(800, 600)
         self.root.state('zoomed')
         self.center_window()
         
         self.criar_menu_superior()
+        self.aviso_saida = ttk.Label(self.root, textvariable=self.mensagem_sessao,
+                                     bootstyle=WARNING, wraplength=740)
         
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=BOTH, expand=True, padx=5, pady=5)
@@ -5152,9 +6008,12 @@ class Application:
         self.aba_refazer = RefazerTab(self.notebook, self)
         self.notebook.add(self.aba_refazer, text="Refazer")
         
-        # Aba Configurações
-        self.aba_config = ConfigTab(self.notebook, self)
-        self.notebook.add(self.aba_config, text="Configurações")
+        self.aba_perfil = GPrintPerfilTab(self.notebook, self)
+        self.notebook.add(self.aba_perfil, text="Perfil")
+        self.aba_config = None
+        if self.conta.admin:
+            self.aba_config = ConfigTab(self.notebook, self)
+            self.notebook.add(self.aba_config, text="Administração central")
         self.notebook.bind('<<NotebookTabChanged>>', self._ao_mudar_aba_configuracoes, add='+')
  
     def iniciar_cadastro_equipamentos(self):
@@ -5178,23 +6037,23 @@ class Application:
         self.equipamentos_cache = equipamentos
         self.atualizar_listas_equipamentos()
         self.aba_refazer.atualizar_setores_refazer()
-        if not equipamentos:
+        if not equipamentos and self.conta.admin:
             self.notebook.select(self.aba_config)
             messagebox.showinfo('Configuracao inicial do GPrint',
                 'Nenhum equipamento ativo foi encontrado.\n\n'
-                'Acesse Configurações > Administração central > Equipamentos e filas, entre com a senha '
-                'administrativa e cadastre as impressoras e suas filas.\n'
+                'Cadastre as impressoras e suas filas na aba Administração central.\n'
                 'O cadastro sera compartilhado pelas estacoes.', parent=self.root)
-            self.aba_config.mostrar_equipamentos()
+            self.aba_config.abrir()
 
     def _ao_mudar_aba_configuracoes(self, _event=None):
         aba_atual = self.notebook.select()
-        if aba_atual != str(self.aba_config):
-            # Sair de Configuracoes revoga o acesso; novo acesso pede senha.
-            self.aba_config.bloquear_cadastro()
+        if self.aba_config:
+            if aba_atual == str(self.aba_config):
+                self.aba_config.abrir()
+            else:
+                self.aba_config.bloquear_cadastro()
         if aba_atual == str(self.aba_refazer):
             self.aba_refazer.atualizar_destinos_refazer()
-            self.aba_refazer.atualizar_operadores_refazer()
             self.aba_refazer.atualizar_setores_refazer()
             self.aba_refazer.carregar_clientes()
         if aba_atual in (str(self.aba_principal),str(self.aba_miolo),str(self.aba_hotfolder)):
@@ -5377,7 +6236,7 @@ class Application:
     
     # ==================== PROCESSAMENTO ====================
     def iniciar_processamento(self):
-        if self.processamento_em_andamento or not verificar_data_limite():
+        if self.processamento_em_andamento or not self.permitir_trabalho() or not verificar_data_limite():
             return
         if not self.arquivos_selecionados:
             messagebox.showwarning("Aviso", "Selecione pelo menos um arquivo para processar!")
@@ -5462,7 +6321,7 @@ class Application:
             with tempfile.TemporaryDirectory(prefix="capa_", dir=PASTA_TRABALHO) as pasta:
                 grupos = {}
                 total = len(restantes)
-                usuario = os.environ.get('USERNAME', 'desconhecido')
+                usuario = self.conta.login
                 for indice, (chave, linha) in enumerate(restantes.copy().items(), 1):
                     if self.cancelamento_capa.is_set():
                         break
@@ -5525,7 +6384,9 @@ class Application:
                         titulo += '_FV'
                     job = f'{titulo}.pdf'
                     dados = self._dados_capa(txt, os.path.basename(destino), fila, quantidade, usuario,
-                                             'envio', 'Não enviado (manual)', copia='1/1')
+                                             'envio', 'Não enviado (manual)', copia='1/1',
+                                             cliente=gprint_identificar_cliente(identific, itens[0][1]['CAMINHO'],
+                                                                               os.path.dirname(txt)))
                     item = {'pdf': destino, 'job': job, 'log': dados, 'copia': 1, 'total_envios': 1,
                             'processo': itens[0][1], 'linhas': [linha for _, linha, _ in itens]}
                     if automatico:
@@ -5569,7 +6430,7 @@ class Application:
 
     def _finalizar_lote_capa(self, sessao, montados, enviados, restantes, falhas_preparo, falhas_txt, falhas_envio):
         cancelado = self.cancelamento_capa.is_set()
-        if restantes and (not cancelado or messagebox.askyesno(
+        if restantes and (not cancelado or not self.permitir_trabalho() or messagebox.askyesno(
             "GPrint - Capa cancelada",
             f"Restam {len(restantes)} linha(s) sem PDF final. Exportar os TXTs em cancelados?",
             parent=self.root,
@@ -5588,15 +6449,18 @@ class Application:
             self._exportar_capa_txt(
                 [linha for linha, _ in falhas_preparo], 'erros_preparo_capa', sessao, falhas_preparo)
         if falhas_txt:
-            messagebox.showwarning("GPrint - Capa", "\n".join(falhas_txt), parent=self.root)
+            for erro in falhas_txt:
+                self._log_lpr_capa(erro, "ERRO")
+            if self.permitir_trabalho():
+                messagebox.showwarning("GPrint - Capa", "\n".join(falhas_txt), parent=self.root)
 
         self._relatorio_envio_capa(falhas_envio, sessao, "Envio original")
         reenviaveis = sum(item['situacao'] == 'reenviar' for item in falhas_envio)
-        if reenviaveis and not cancelado and messagebox.askyesno(
+        if reenviaveis and not cancelado and self.permitir_trabalho() and messagebox.askyesno(
             "GPrint - Reenviar capas?",
             f"Reenviar agora {reenviaveis} PDF(s) agrupado(s) já montado(s), na fila original?",
             parent=self.root,
-        ):
+        ) and self.permitir_trabalho():
             self.status_label.config(text="Reenviando PDFs de capa…")
             threading.Thread(
                 target=self._reenviar_capas,
@@ -5638,14 +6502,19 @@ class Application:
             if linhas:
                 self._exportar_capa_txt(linhas, pasta, sessao)
         tem_falhas = bool(falha_preparo or reenvio or conferir)
-        self.finalizar_processamento(not tem_falhas, cancelado)
         aviso = f"PDFs agrupados: {montados} | Envios aceitos pelo LPR: {enviados}."
         if conferir:
             aviso += "\nConfira os envios com timeout na impressora antes de reenviar."
         if reenvio:
             aviso += "\nOs PDFs agrupados continuam disponíveis para envio manual. Consulte o relatório no log."
         exibir = messagebox.showwarning if tem_falhas or cancelado else messagebox.showinfo
-        exibir("GPrint - Capa", aviso, parent=self.root)
+        try:
+            if self.permitir_trabalho():
+                exibir("GPrint - Capa", aviso, parent=self.root)
+            else:
+                self._log_lpr_capa(aviso, "ERRO" if tem_falhas else "INFO")
+        finally:
+            self.finalizar_processamento(not tem_falhas, cancelado)
 
     def _exportar_capa_txt(self, linhas, subpasta, sessao, falhas=()):
         itens = [(linha, linha['QTD']) for linha in sorted(linhas, key=lambda p: (p['TXT_ORIGEM'], p['LINHA']))]
@@ -5661,7 +6530,7 @@ class Application:
                 except OSError as erro:
                     self._log_lpr_capa(f"Falha ao registrar erros de preparo: {erro}", "ERRO")
         gprint_exportar_txt_pendentes(itens, subpasta, sessao, f"GPrint - {subpasta}", self.root,
-                                     self.adicionar_log)
+                                     self.adicionar_log, notificar=self.permitir_trabalho())
 
     def setup_drag_and_drop(self):
         self.root.drop_target_register(DND_FILES)
@@ -5683,8 +6552,14 @@ class Application:
         y = (self.root.winfo_screenheight() - height) // 2
         self.root.geometry(f'+{x}+{y}')
     
+    def texto_perfil_menu(self):
+        nome = self.conta.nome or self.conta.login
+        if len(nome) > 32:
+            nome = nome[:31].rstrip() + '…'
+        return f'{nome} · {GPRINT_PERFIS[self.conta.perfil]}'
+
     def criar_menu_superior(self):
-        menubar = tk.Menu(self.root)
+        self.menu_superior = menubar = tk.Menu(self.root)
 
         # =========================
         # MENU TEMAS
@@ -5727,6 +6602,10 @@ class Application:
         menu_ajuda.add_command(label="Sobre", command=self.mostrar_sobre)
 
         menubar.add_cascade(label="Ajuda", menu=menu_ajuda)
+        menubar.add_command(label=self.texto_perfil_menu(),
+                            command=lambda: self.notebook.select(self.aba_perfil))
+        self.indice_perfil_menu = menubar.index('end')
+        menubar.add_command(label='Sair', command=self.confirmar_saida)
 
         self.root.config(menu=menubar)
     
@@ -5738,9 +6617,8 @@ class Application:
         messagebox.showinfo("Tema Alterado", f"Tema mudado para: {self.tema_atual.get().capitalize()}")
     
     def aplicar_cores_tema(self):
-        # Atualiza os previews de cor da aba Configurações
-        if hasattr(self, 'aba_config') and hasattr(self.aba_config, 'atualizar_previews'):
-            self.aba_config.atualizar_previews()
+        if hasattr(self, 'aba_perfil'):
+            self.aba_perfil.preferencias.atualizar_previews()
     
     def mostrar_sobre(self):
         import tkinter as tk
@@ -5797,7 +6675,7 @@ class Application:
         tk.Label(main, text="Montagem e fluxo de produção gráfica",
                  font=("Segoe UI", 10), bg="#101a2d", fg="#8ebcff").pack()
 
-        versao_badge = tk.Label(main, text="VERSÃO 14.0", font=("Segoe UI", 9, "bold"),
+        versao_badge = tk.Label(main, text="VERSÃO 15.0", font=("Segoe UI", 9, "bold"),
                                 bg="#1d4ed8", fg="#ffffff", padx=13, pady=6)
         versao_badge.pack(pady=(14, 18))
 
@@ -6425,6 +7303,8 @@ class HotfolderTab(ttk.Frame):
         self.log("Lista limpa")
 
     def start_send(self):
+        if not self.app.permitir_trabalho():
+            return
         machine=self.machine_var.get()
         maquina=getattr(self,'equipamentos_disponiveis',{}).get(machine)
         if not maquina:
@@ -6451,12 +7331,22 @@ class HotfolderTab(ttk.Frame):
         self.cancel_btn.config(state=tk.NORMAL)
         # O envio usa o nome EXATO de fila cadastrado, sem alterar os argumentos LPR.
         self.equipamento_envio_atual=maquina.copy()
-        thread=threading.Thread(target=self._send_thread,args=(machine,fila,None),daemon=True)
+        thread=threading.Thread(target=self._executar_envio, args=(machine, fila), daemon=True)
         thread.start()
 
     def cancel(self):
         self.cancel_send = True
         self.log("Cancelamento solicitado...")
+
+    def _executar_envio(self, maquina, fila):
+        try:
+            self._send_thread(maquina, fila, None)
+        except Exception:
+            logging.exception('Falha no envio pelo Hotfolder.')
+            self.after(0, self.send_btn.config, {'state': tk.NORMAL})
+            self.after(0, self.cancel_btn.config, {'state': tk.DISABLED})
+        finally:
+            self.sending = False
 
     def _send_thread(self, machine, formato, papel):
         config = self.equipamento_envio_atual
@@ -6515,7 +7405,6 @@ class HotfolderTab(ttk.Frame):
         self.after(0, lambda: self.current_file_label.config(text="Envio finalizado" if success == total else "Envio com falhas"))
         self.after(0, self.cancel_btn.config, {'state': tk.DISABLED})
         self.after(0, self.send_btn.config, {'state': tk.NORMAL})
-        self.sending = False
 
         if not self.cancel_send:
             if success == total:
@@ -6831,7 +7720,6 @@ class RefazerTab(ttk.Frame):
         self.subpasta_var = tk.StringVar()
         self.busca_lote_var = tk.StringVar()
         self.lotes_disponiveis = []
-        self.operador_var = tk.StringVar()
         self.filtro_var = tk.StringVar()
         self.idx_capa = -1
         self.idx_miolo = -1
@@ -6841,7 +7729,6 @@ class RefazerTab(ttk.Frame):
         self.enviar_refazer_var = tk.BooleanVar(value=True)
         self.enviar_uma_copia_var = tk.BooleanVar(value=False)
         self.repositorio_refazer = GPrintRefazerRepositorio()
-        self._consulta_operadores_em_andamento = False
         self._equipamentos_refazer = {}
         self._filas_refazer = {}
         self._fila_refazer = {}
@@ -7395,9 +8282,9 @@ class RefazerTab(ttk.Frame):
         self.busca_lote_var.trace_add("write", self._filtrar_lotes)
 
         ttk.Label(top, text="Operador").grid(row=1, column=0, padx=5, pady=5, sticky="w")
-        self.cb_operador = ttk.Combobox(top, values=[], textvariable=self.operador_var, state='readonly')
-        self.cb_operador.grid(row=1, column=1, padx=5, pady=5, sticky="ew")
-        # Operadores sao recebidos do cadastro central ao entrar na aba.
+        conta = self.app.conta
+        self.operador_texto = tk.StringVar(value=conta.nome or conta.login)
+        ttk.Label(top, textvariable=self.operador_texto).grid(row=1, column=1, padx=5, pady=5, sticky='w')
 
         ttk.Label(top, text="Filtro").grid(row=1, column=2, padx=5, pady=5, sticky="w")
         filtro_entry = ttk.Entry(top, textvariable=self.filtro_var)
@@ -7422,9 +8309,10 @@ class RefazerTab(ttk.Frame):
         self.btn_limpar = ttk.Button(botoes_top, text="Limpar filtros", command=self.limpar,
                                     bootstyle=DANGER)
         self.btn_limpar.grid(row=0, column=2, padx=5, sticky="ew")
-        ttk.Button(botoes_top, text='Resumo de perdas (restrito)',
-                   command=self.mostrar_resumo_perdas, bootstyle=SECONDARY
-                   ).grid(row=1, column=0, columnspan=3, sticky='ew', padx=5, pady=(6, 0))
+        if self.app.conta.admin:
+            ttk.Button(botoes_top, text='Resumo de perdas (restrito)',
+                       command=self.mostrar_resumo_perdas, bootstyle=SECONDARY
+                       ).grid(row=1, column=0, columnspan=3, sticky='ew', padx=5, pady=(6, 0))
 
         paned = tk.PanedWindow(main_frame, orient="vertical", sashrelief="raised", sashwidth=8, bg="#000000")
         paned.grid(row=1, column=0, sticky="nsew", pady=5,padx=10)
@@ -7576,32 +8464,6 @@ class RefazerTab(ttk.Frame):
             width=22
         )
         self.btn_processar.grid(row=0, column=1, sticky="e")
-
-    def atualizar_operadores_refazer(self):
-        """Busca operadores ativos sem bloquear a interface durante leitura da rede."""
-        if self._consulta_operadores_em_andamento:
-            return
-        self._consulta_operadores_em_andamento = True
-        def consultar():
-            try:
-                operadores = self.app.repositorio_equipamentos.listar_operadores()
-                nomes = [o['nome'] for o in operadores]
-            except Exception as exc:
-                logging.warning('Refazer: cadastro de operadores indisponivel: %s', exc)
-                nomes = []
-            def aplicar():
-                self._consulta_operadores_em_andamento = False
-                if not self.winfo_exists():
-                    return
-                atual = self.operador_var.get()
-                self.cb_operador.configure(values=nomes)
-                if atual not in nomes:
-                    self.operador_var.set(nomes[0] if len(nomes) == 1 else '')
-            try:
-                self.after(0, aplicar)
-            except (tk.TclError, RuntimeError):
-                pass
-        threading.Thread(target=consultar, daemon=True).start()
 
     def atualizar_setores_refazer(self):
         if self._consulta_setores_refazer:
@@ -7793,15 +8655,30 @@ class RefazerTab(ttk.Frame):
         falhas = []
         for arquivo, destino, registro_id in trabalhos:
             quantidade = destino['envios']
+            maquina = destino['maquina']
+            nome_pdf = os.path.basename(arquivo)
             aceitos = 0
             erros = []
             for copia in range(1, quantidade + 1):
                 self.progress_label.configure(text=f'Enviando: {posicao + copia}/{total}')
                 self.update_idletasks()
+                timeout = False
                 try:
                     ok, detalhe = self._enviar_refazer_lpr(arquivo, destino)
                 except subprocess.TimeoutExpired:
-                    erros.append(f'cópia {copia}: tempo esgotado, aceite incerto')
+                    timeout = True
+                    ok, detalhe = False, 'tempo esgotado, aceite incerto'
+                self.app.registrar_log_sqlite({
+                    'usuario': self.app.conta.login, 'lote': destino['pasta_lote'], 'pilha': 'Refazer',
+                    'cliente': destino['cliente'],
+                    'arquivo': nome_pdf, 'maquina': gprint_nome_maquina(maquina), 'ip': maquina['ip'],
+                    'formato': destino['fila'], 'modo': f"refazer_{destino['tipo'].lower()}",
+                    'quantidade': destino['quantidade'] if destino['tipo'] == 'CAPA' else 1,
+                    'status': 'Enviado' if ok else 'Timeout no envio' if timeout else 'Falha no envio',
+                    'erro': detalhe, 'copia': f'{copia}/{quantidade}', 'envio_ok': int(ok),
+                })
+                if timeout:
+                    erros.append(f'cópia {copia}: {detalhe}')
                     if copia < quantidade:
                         erros.append(f'{quantidade - copia} cópia(s) restantes sem tentativa')
                     break
@@ -8072,7 +8949,6 @@ class RefazerTab(ttk.Frame):
     def limpar(self):
         self._limpar_lista_origem()
         self.filtro_var.set("")
-        self.operador_var.set('')
 
     def _aplicar_edicao_em_linhas(self, iids):
         """Atualiza setor/máquina/fila sem misturar filas de equipamentos distintos."""
@@ -8239,7 +9115,7 @@ class RefazerTab(ttk.Frame):
 
     def executar(self):
         """Bloqueia execução duplicada; sempre restaura o botão, mesmo após falha."""
-        if self._refazer_em_execucao:
+        if self._refazer_em_execucao or not self.app.permitir_trabalho():
             return
         self._refazer_em_execucao = True
         self.btn_processar.configure(state='disabled')
@@ -8258,8 +9134,7 @@ class RefazerTab(ttk.Frame):
             self.btn_processar.configure(state='normal')
 
     def mostrar_resumo_perdas(self):
-        """Relatorio restrito: consulta e renderizacao somente apos senha correta."""
-        if not gprint_autorizar_relatorio(self):
+        if not self.app.conta.admin or not self.app.permitir_trabalho():
             return
         GPrintJanelaResumoPerdas(self, self.repositorio_refazer, self.app.repositorio_equipamentos)
 
@@ -8288,14 +9163,9 @@ class RefazerTab(ttk.Frame):
                     'Confirme se máquina e fila estão corretas.\n'
                     'Cada PDF de capa terá a quantidade informada na sua linha.', parent=self):
                 return
-        operador = self.operador_var.get()
+        operador = self.app.conta.login
         sangria_miolo = obter_sangria_padrao_miolo()
 
-        if not operador:
-            messagebox.showwarning('GPrint - Refazer',
-                'Selecione um operador cadastrado em Configurações > Administração central > Operadores do Refazer.',
-                parent=self)
-            return
         # Inicializa a fila DURAVEL antes de copiar ou montar qualquer PDF.
         try:
             self.repositorio_refazer.preparar_local()
@@ -8331,7 +9201,8 @@ class RefazerTab(ttk.Frame):
             tipo_atual = item_original['tipo']
             destino_impressao = plano_destinos.get(iid)
             if destino_impressao:
-                destino_impressao['lote'] = lote
+                destino_impressao.update(lote=lote, pasta_lote=pasta_lote, tipo=tipo_atual,
+                                         quantidade=int(qtd), cliente=cliente)
             tratamento = self._setores_refazer[setor]
             registro_id = self.repositorio_refazer.registrar(
                 sessao_id=sessao_id, cliente=cliente, lote=lote,
@@ -8513,6 +9384,7 @@ class RefazerTab(ttk.Frame):
             enviados, falhas = self._enviar_resultados_refazer(arquivos_para_envio)
             if len(arquivos_para_envio) < len(plano_destinos):
                 falhas.append(f'{len(plano_destinos)-len(arquivos_para_envio)} arquivo(s) sem PDF pronto para envio.')
+            gprint_sincronizar_pendentes(self.app.log_db_path, root=self.app.root)
         # Registros novos e pendentes de execucoes anteriores sao sincronizados.
         sincronizados, erro_sincronizacao = self.repositorio_refazer.sincronizar()
         pendentes = self.repositorio_refazer.pendentes()
@@ -8533,8 +9405,11 @@ class RefazerTab(ttk.Frame):
                        '\nVerifique a rede da produção e informe o Guilherme.')
         else:
             resumo += f'\n\nHistórico de retrabalho sincronizado ({sincronizados} registro(s)).'
-        (messagebox.showwarning if falhas or pendentes else messagebox.showinfo)(
-            'GPrint - Resultado do Refazer', resumo, parent=self)
+        if self.app.permitir_trabalho():
+            (messagebox.showwarning if falhas or pendentes else messagebox.showinfo)(
+                'GPrint - Resultado do Refazer', resumo, parent=self)
+        else:
+            logging.info('Refazer: %s', resumo)
 
 import os
 import csv
@@ -8543,6 +9418,12 @@ from datetime import datetime, timedelta
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
+GPRINT_MODOS_MIOLO_HISTORICO = (
+    'refazer_miolo', 'corta_empilha_rotacionado', 'Corta_empilha', 'grampo', 'dois_na_folha',
+    'dois_na_folha_rotacionado', 'um_na_folha_atexco', 'um_na_folha',
+)
+
+
 def gprint_material_historico(pilha, arquivo, modo):
     """O TXT de origem tem prioridade sobre nomes de arquivos e modos."""
     origem = str(pilha or '').upper()
@@ -8550,8 +9431,10 @@ def gprint_material_historico(pilha, arquivo, modo):
         return 'Miolo'
     if 'UICLAP_CAPA_' in origem:
         return 'Capa'
-    if modo in ('capa_marcacao', 'mesclagem', 'envio'):
+    if modo in ('capa_marcacao', 'mesclagem', 'envio', 'refazer_capa'):
         return 'Capa'
+    if modo in GPRINT_MODOS_MIOLO_HISTORICO:
+        return 'Miolo'
     arquivo = str(arquivo or '').upper()
     if '-MIOLO-' in arquivo or 'MIOLO_' in arquivo:
         return 'Miolo'
@@ -8585,6 +9468,8 @@ def gprint_descricao_modo(modo):
         'capa_marcacao': 'Marcação de capa',
         'mesclagem': 'Mesclagem de capas',
         'envio': 'Envio do PDF mesclado',
+        'refazer_capa': 'Refazer capa',
+        'refazer_miolo': 'Refazer miolo',
         'corta_empilha_rotacionado': 'Corta/empilha rotacionado',
         'Corta_empilha': 'Corta e empilha',
         'grampo': 'Grampo',
@@ -8644,16 +9529,16 @@ def gprint_resumo_historico_agrupado(grupos):
                 r['capa_pdfs_mesclados'] += eventos
             elif status == 'Enviado':
                 r['capa_pdfs_enviados'] += eventos
-                if modo == 'envio':
+                if modo in ('envio', 'refazer_capa'):
                     r['capa_capas_enviadas'] += quantidade
-            elif status == 'Falha no envio':
+            elif status in GPRINT_FALHAS_ENVIO:
                 r['capa_falhas_lpr'] += eventos
         elif material == 'Miolo':
             if status == 'Montagem OK':
                 r['miolo_pdfs_montados'] += eventos
             elif status == 'Enviado':
                 r['miolo_envios_lpr'] += eventos
-            elif status == 'Falha no envio':
+            elif status in GPRINT_FALHAS_ENVIO:
                 r['miolo_falhas_lpr'] += eventos
             elif status == 'Salvo':
                 r['miolo_pdfs_salvos'] += eventos
@@ -8664,15 +9549,270 @@ def gprint_resumo_historico_agrupado(grupos):
 
 def gprint_tipo_historico_sql():
     """Classificacao no SQL, compativel com a exibicao de eventos antigos."""
+    modos_miolo = ','.join(f"'{modo}'" for modo in GPRINT_MODOS_MIOLO_HISTORICO)
     return ("CASE "
             "WHEN instr(upper(coalesce(pilha,'')), 'UICLAP_MIOLO_') > 0 THEN 'Miolo' "
             "WHEN instr(upper(coalesce(pilha,'')), 'UICLAP_CAPA_') > 0 THEN 'Capa' "
-            "WHEN modo IN ('capa_marcacao','mesclagem','envio') THEN 'Capa' "
+            "WHEN modo IN ('capa_marcacao','mesclagem','envio','refazer_capa') THEN 'Capa' "
+            f"WHEN modo IN ({modos_miolo}) THEN 'Miolo' "
             "WHEN instr(upper(coalesce(arquivo,'')), '-MIOLO-') > 0 "
             "OR instr(upper(coalesce(arquivo,'')), 'MIOLO_') > 0 THEN 'Miolo' "
             "WHEN instr(upper(coalesce(arquivo,'')), '-CAPA-') > 0 "
             "OR instr(upper(coalesce(arquivo,'')), 'CAPA_') > 0 THEN 'Capa' "
             "ELSE 'Outro' END")
+
+
+GPRINT_FALHAS_ENVIO = ('Falha no envio', 'Timeout no envio', 'Falha no reenvio', 'Timeout no reenvio')
+
+
+def gprint_semana_perfil(hoje):
+    inicio = hoje - timedelta(days=hoje.weekday())
+    return inicio, inicio + timedelta(days=7)
+
+
+def gprint_identificar_cliente(*referencias):
+    """Reconhece o cliente em identificações de produção ou caminhos de origem."""
+    aliases = (
+        (r'bookwire', 'BOOKWIRE'), (r'tray', 'TRAY'), (r'fft[ _-]+editora', 'FFT EDITORA'),
+        (r'olejnik', 'OLEJNIK'), (r'(?:o[ _-]+)?ateneum', 'ATENEUM'),
+        (r'uiclap[ _-]+antigo|api_docuprint|uiclap(?![_ -]+(?:capa|miolo)(?![a-z0-9]))', 'UICLAP'),
+    )
+    for referencia in referencias:
+        texto = gprint_chave_nome_login(str(referencia or ''))
+        for padrao, cliente in aliases:
+            if re.search(rf'(?<![a-z0-9])(?:{padrao})(?![a-z0-9])', texto):
+                return cliente
+        pastas = re.split(r'[/\\]+', str(referencia or ''))
+        for indice, pasta in enumerate(pastas[:-1]):
+            if pasta.strip(' _').casefold() == 'capas de pod agrupadas':
+                return pastas[indice + 1].strip()
+    return ''
+
+
+@dataclass(frozen=True)
+class GPrintProducaoSemanal:
+    envios_capa: int
+    capas: int
+    envios_miolo: int
+    maquina: str
+    cliente: str
+
+    @property
+    def envios(self):
+        return self.envios_capa + self.envios_miolo
+
+
+def gprint_comparar_producao(caminho, logins, inicio, fim):
+    """Reúne os envios de capa e miolo da mesma semana para todos os perfis."""
+    gprint_checar_banco_central(caminho)
+    totais = {login: [0, 0, 0] for login in logins}
+    maquinas = {login: {} for login in logins}
+    clientes = {login: {} for login in logins}
+    tipo = gprint_tipo_historico_sql()
+    with closing(sqlite3.connect(GPrintBancosAdministrativos._uri_banco(Path(caminho)),
+                                 uri=True, timeout=10)) as conexao:
+        colunas = {c[1] for c in conexao.execute('PRAGMA table_info(logs)')}
+        cliente_sql = 'cliente' if 'cliente' in colunas else "''"
+        grupos = conexao.execute(f"""
+            SELECT lower(usuario) AS login, maquina, {tipo} AS material, modo,
+                   {cliente_sql} AS cliente_registrado, lote, pilha, arquivo, COUNT(*),
+                   COALESCE(SUM(CASE WHEN quantidade > 0 THEN quantidade ELSE 0 END), 0)
+            FROM logs WHERE data_hora >= ? AND data_hora < ? AND status = 'Enviado'
+            GROUP BY login, maquina, material, modo, cliente_registrado, lote, pilha, arquivo
+        """, (inicio.isoformat(), fim.isoformat()))
+        for login, maquina, material, modo, registrado, lote, pilha, arquivo, envios, unidades in grupos:
+            if login not in totais or material not in ('Capa', 'Miolo'):
+                continue
+            valores = totais[login]
+            if material == 'Capa':
+                valores[0] += envios
+                if modo in ('envio', 'refazer_capa'):
+                    valores[1] += unidades
+            else:
+                valores[2] += envios
+            cliente = (gprint_identificar_cliente(registrado) or str(registrado or '').strip()
+                       or gprint_identificar_cliente(arquivo, lote, pilha))
+            for nome, contagem in ((gprint_nome_equipamento(maquina).strip(), maquinas[login]),
+                                   (cliente, clientes[login])):
+                if nome:
+                    rotulo, acumulado = contagem.get(nome.casefold(), (nome, 0))
+                    contagem[nome.casefold()] = (rotulo, acumulado + envios)
+
+    def mais_usado(contagem):
+        return min(contagem.values(), key=lambda item: (-item[1], item[0].casefold()), default=('—', 0))[0]
+
+    return {login: GPrintProducaoSemanal(*valores, mais_usado(maquinas[login]), mais_usado(clientes[login]))
+            for login, valores in totais.items()}
+
+
+def gprint_ranking_producao(dados):
+    ordenados = sorted(dados, key=lambda login: (-dados[login].envios, login))
+    ranking = []
+    posicao, anterior = 0, None
+    for indice, login in enumerate(ordenados, 1):
+        total = dados[login].envios
+        if total != anterior:
+            posicao, anterior = indice, total
+        ranking.append((login, posicao if total else None))
+    return ranking
+
+
+class GPrintPerfilTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, padding=(8, 6))
+        self.app = app
+        self._resposta = queue.SimpleQueue()
+        self._consultando = False
+
+        abas = ttk.Notebook(self)
+        abas.pack(fill='both', expand=True)
+        visao = ttk.Frame(abas, padding=12)
+        abas.add(visao, text='Visão geral')
+        self.preferencias = GPrintPreferenciasTab(abas)
+        abas.add(self.preferencias, text='Preferências pessoais')
+        visao.columnconfigure(0, weight=1)
+        visao.rowconfigure(3, weight=1)
+
+        sessao = ttk.Frame(visao, padding=(16, 10), bootstyle='secondary')
+        sessao.grid(row=0, column=0, sticky='ew')
+        sessao.columnconfigure(0, weight=1)
+        self.nome_texto = tk.StringVar()
+        self.identidade_texto = tk.StringVar()
+        self.sessao_texto = tk.StringVar()
+        ttk.Label(sessao, textvariable=self.nome_texto, font=('Segoe UI', 18, 'bold'),
+                  wraplength=400, bootstyle='inverse-secondary').grid(row=0, column=0, sticky='w')
+        ttk.Label(sessao, textvariable=self.identidade_texto, bootstyle='inverse-secondary').grid(
+            row=1, column=0, sticky='w')
+        ttk.Label(sessao, textvariable=self.sessao_texto, justify='right',
+                  bootstyle='inverse-secondary').grid(row=0, column=1, rowspan=2, sticky='e')
+        acoes = ttk.Frame(sessao, bootstyle='secondary')
+        acoes.grid(row=2, column=1, sticky='e', pady=(4, 0))
+        ttk.Button(acoes, text='Sair', command=app.confirmar_saida,
+                   bootstyle='danger-outline').pack(side='right', padx=(6, 0))
+        ttk.Button(acoes, text='Alterar senha', command=app.alterar_minha_senha).pack(side='right')
+        ttk.Button(acoes, text='Alterar nome', command=app.alterar_meu_nome).pack(side='right', padx=6)
+        self.atualizar_conta_propria()
+
+        controle = ttk.Frame(visao)
+        controle.grid(row=1, column=0, sticky='ew', pady=(12, 8))
+        self.periodo = tk.StringVar()
+        ttk.Label(controle, textvariable=self.periodo, font=('Segoe UI', 12, 'bold')).pack(side='left')
+        self.carregar_btn = ttk.Button(controle, text='Carregar', command=self.consultar, bootstyle='primary')
+        self.carregar_btn.pack(side='right')
+        self._mostrar_periodo(*gprint_semana_perfil(date.today()))
+
+        cartoes = ttk.Frame(visao)
+        cartoes.grid(row=2, column=0, sticky='ew', pady=(0, 10))
+        self.indicadores = []
+        for indice, (titulo, estilo) in enumerate((
+            ('Meus envios de capa', 'primary'), ('Minhas capas (unid.)', 'secondary'),
+            ('Meus envios de miolo', 'info'), ('Máquina mais usada', 'primary'),
+            ('Cliente com mais envios', 'success'),
+        )):
+            cartoes.columnconfigure(indice, weight=1, uniform='indicadores')
+            cartao = ttk.LabelFrame(cartoes, text=titulo, padding=(10, 6), bootstyle=estilo)
+            cartao.grid(row=0, column=indice, sticky='nsew', padx=(0, 7) if indice < 4 else 0)
+            valor = tk.StringVar(value='—')
+            ttk.Label(cartao, textvariable=valor, font=('Segoe UI', 22 if indice < 3 else 12, 'bold'),
+                      wraplength=125 if indice >= 3 else 0,
+                      bootstyle=estilo).pack(anchor='w')
+            self.indicadores.append(valor)
+
+        painel = ttk.LabelFrame(visao, text='Ranking da semana', padding=6)
+        painel.grid(row=3, column=0, sticky='nsew')
+        painel.columnconfigure(0, weight=1)
+        painel.rowconfigure(0, weight=1)
+        colunas = (
+            ('posicao', 'Pos.', 42), ('usuario', 'Usuário', 130), ('total', 'Total', 64),
+            ('capa', 'Envios capa', 84), ('unidades', 'Capas (unid.)', 85), ('miolo', 'Envios miolo', 90),
+            ('maquina', 'Máquina mais usada', 126), ('cliente', 'Cliente mais enviado', 132),
+        )
+        self.tabela = ttk.Treeview(painel, columns=[c[0] for c in colunas], show='headings', height=8)
+        for coluna, titulo, largura in colunas:
+            self.tabela.heading(coluna, text=titulo)
+            ancora = 'w' if coluna in ('usuario', 'maquina', 'cliente') else 'e'
+            self.tabela.column(coluna, width=largura, minwidth=largura, anchor=ancora)
+        self.tabela.grid(row=0, column=0, sticky='nsew')
+        barra = ttk.Scrollbar(painel, command=self.tabela.yview)
+        barra.grid(row=0, column=1, sticky='ns')
+        horizontal = ttk.Scrollbar(painel, orient='horizontal', command=self.tabela.xview)
+        horizontal.grid(row=1, column=0, sticky='ew')
+        self.tabela.configure(yscrollcommand=barra.set, xscrollcommand=horizontal.set)
+
+        self.estado = tk.StringVar(value='Clique em Carregar para consultar os envios desta semana.')
+        ttk.Label(visao, textvariable=self.estado).grid(row=4, column=0, sticky='w', pady=(6, 0))
+
+    def atualizar_conta_propria(self):
+        conta = self.app.conta
+        self.nome_texto.set(conta.nome or conta.login)
+        identidade = f'@{conta.login}  ·  ' if conta.nome else ''
+        self.identidade_texto.set(identidade + GPRINT_PERFIS[conta.perfil])
+        self.atualizar_sessao()
+
+    def atualizar_sessao(self):
+        inicio = self.app.inicio_sessao.strftime('%d/%m às %H:%M')
+        limite = self.app.limite_sessao
+        saida = limite.strftime('%d/%m às %H:%M') if limite else 'Sem horário definido'
+        self.sessao_texto.set(f'Sessão iniciada em {inicio}\nSaída programada · {saida}')
+
+    def _mostrar_periodo(self, inicio, fim):
+        self.periodo.set(f'Semana atual  ·  {inicio:%d/%m} a {fim - timedelta(days=1):%d/%m}')
+
+    def consultar(self):
+        if self._consultando or not self.app.permitir_trabalho():
+            return
+        self._consultando = True
+        self.carregar_btn.configure(state='disabled')
+        self.estado.set('Carregando os números da semana…')
+        self.tabela.delete(*self.tabela.get_children())
+        for indicador in self.indicadores:
+            indicador.set('—')
+        conta = self.app.conta
+        caminho = self.app.log_db_path
+        inicio, fim = gprint_semana_perfil(date.today())
+        self._mostrar_periodo(inicio, fim)
+
+        def consultar_em_background():
+            try:
+                perfis = {perfil.login: perfil for perfil in self.app.acessos.listar_perfis(conta)}
+                perfis[conta.login] = conta
+                dados = gprint_comparar_producao(caminho, perfis, inicio, fim)
+            except (GPrintBancoIndisponivel, OSError, sqlite3.Error):
+                logging.exception('Não foi possível consultar a produção da semana.')
+                self._resposta.put(None)
+                return
+            self._resposta.put((perfis, dados))
+
+        threading.Thread(target=consultar_em_background, daemon=True).start()
+        self.after(100, self._mostrar_resultado)
+
+    def _mostrar_resultado(self):
+        try:
+            resultado = self._resposta.get_nowait()
+        except queue.Empty:
+            self.after(100, self._mostrar_resultado)
+            return
+        self._consultando = False
+        self.carregar_btn.configure(state='normal')
+        if resultado is None:
+            self.estado.set('Consulta indisponível. Verifique a rede e clique em Carregar novamente.')
+            return
+        perfis, dados = resultado
+        meu_login = self.app.conta.login
+        meu = dados[meu_login]
+        for indicador, valor in zip(self.indicadores, (meu.envios_capa, meu.capas, meu.envios_miolo,
+                                                      meu.maquina, meu.cliente)):
+            indicador.set(f'{valor:,}'.replace(',', '.') if isinstance(valor, int) else valor)
+        for login, posicao in gprint_ranking_producao(dados):
+            perfil = self.app.conta if login == meu_login else perfis[login]
+            nome = perfil.nome or login
+            if login == meu_login:
+                nome += ' (você)'
+            producao = dados[login]
+            self.tabela.insert('', 'end', values=(f'{posicao}º' if posicao else '—', nome, producao.envios,
+                               producao.envios_capa, producao.capas, producao.envios_miolo,
+                               producao.maquina, producao.cliente))
+        self.estado.set(f'Carregado às {datetime.now():%H:%M}  ·  Posição pelo total de envios de capa e miolo.')
 
 
 class HistoricoTab(ttk.Frame):
@@ -8685,6 +9825,8 @@ class HistoricoTab(ttk.Frame):
         self.ordem_atual = None
         self._busca_em_andamento = False
         self._usuarios_carregados = False
+        self._usuarios_historico = ()
+        self._opcoes_usuarios = {}
         self._resultado_busca = queue.Queue()
         self.setup_ui()
         # Sem self.after(..., buscar): nao acessar rede apenas por abrir a aba.
@@ -8693,92 +9835,74 @@ class HistoricoTab(ttk.Frame):
         main_frame = ttk.Frame(self, padding=10)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        filtro_frame = ttk.LabelFrame(main_frame, text="🔍 Filtros de Histórico", bootstyle="primary")
-        filtro_frame.pack(fill=tk.X, pady=(0, 10))
+        filtros = ttk.LabelFrame(main_frame, text="Filtros", padding=(12, 6, 12, 10))
+        filtros.pack(fill=tk.X, pady=(0, 8))
+        filtros.columnconfigure((0, 1, 2, 3), weight=1, uniform="filtros")
 
-        row1 = ttk.Frame(filtro_frame)
-        row1.pack(fill=tk.X, padx=5, pady=5)
-        ttk.Label(row1, text="De:").pack(side=tk.LEFT, padx=(0, 2))
-        self.data_inicio = ttk.Entry(row1, width=12)
-        self.data_inicio.pack(side=tk.LEFT, padx=2)
+        def campo(rotulo, widget, linha, coluna):
+            margem = (0, 10) if coluna < 3 else 0
+            ttk.Label(filtros, text=rotulo).grid(row=2*linha, column=coluna, sticky="w",
+                                                padx=margem, pady=(4, 2))
+            widget.grid(row=2*linha+1, column=coluna, sticky="ew", padx=margem)
+            return widget
+
+        def seletor(rotulo, valores, linha, coluna):
+            combo = campo(rotulo, ttk.Combobox(filtros, values=valores, width=12, state="readonly"),
+                          linha, coluna)
+            combo.current(0)
+            return combo
+
+        self.data_inicio = campo("De", ttk.Entry(filtros, width=10), 0, 0)
+        self.data_fim = campo("Até", ttk.Entry(filtros, width=10), 0, 1)
         self.data_inicio.insert(0, (datetime.now() - timedelta(days=30)).strftime("%d/%m/%Y"))
-        ttk.Label(row1, text="Até:").pack(side=tk.LEFT, padx=(10, 2))
-        self.data_fim = ttk.Entry(row1, width=12)
-        self.data_fim.pack(side=tk.LEFT, padx=2)
         self.data_fim.insert(0, datetime.now().strftime("%d/%m/%Y"))
-        self.usar_data = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row1, text="Filtrar por data", variable=self.usar_data).pack(side=tk.LEFT, padx=20)
+        self.usuario_combo = seletor("Usuário", ("Todos",), 0, 2)
+        self.atualizar_usuarios()
+        self.usuario_combo.set(self._usuario_padrao())
+        self.maquina_combo = seletor("Máquina", ("Todas",), 0, 3)
 
-        row2 = ttk.Frame(filtro_frame)
-        row2.pack(fill=tk.X, padx=5, pady=5)
-        ttk.Label(row2, text="Lote:").pack(side=tk.LEFT)
-        self.lote_entry = ttk.Entry(row2, width=26)
-        self.lote_entry.pack(side=tk.LEFT, padx=5)
-        ttk.Label(row2, text="Pilha:").pack(side=tk.LEFT, padx=(12, 0))
-        self.pilha_entry = ttk.Entry(row2, width=25)
-        self.pilha_entry.pack(side=tk.LEFT, padx=5)
-        ttk.Label(row2, text="Arquivo:").pack(side=tk.LEFT, padx=(12, 0))
-        self.arquivo_entry = ttk.Entry(row2, width=25)
-        self.arquivo_entry.pack(side=tk.LEFT, padx=5)
-
-        row3 = ttk.Frame(filtro_frame)
-        row3.pack(fill=tk.X, padx=5, pady=5)
-        ttk.Label(row3, text="Tipo:").pack(side=tk.LEFT)
-        self.tipo_combo = ttk.Combobox(row3, values=["Todos", "Capa", "Miolo"], width=10, state="readonly")
-        self.tipo_combo.pack(side=tk.LEFT, padx=5)
-        self.tipo_combo.current(0)
-        ttk.Label(row3, text="Operação:").pack(side=tk.LEFT, padx=(12, 0))
-        self.operacao_combo = ttk.Combobox(
-            row3, values=["Todas", "Montagem", "Mesclagem", "Envio LPR", "Falha LPR", "Salvo sem envio"],
-            width=18, state="readonly")
-        self.operacao_combo.pack(side=tk.LEFT, padx=5)
-        self.operacao_combo.current(0)
-        ttk.Label(row3, text="Máquina:").pack(side=tk.LEFT, padx=(12, 0))
-        maquinas = ["Todas"]
-        self.maquina_combo = ttk.Combobox(row3, values=maquinas, width=27, state="readonly")
-        self.maquina_combo.pack(side=tk.LEFT, padx=5)
-        self.maquina_combo.current(0)
-
-        row4 = ttk.Frame(filtro_frame)
-        row4.pack(fill=tk.X, padx=5, pady=5)
-        ttk.Label(row4, text="Usuário:").pack(side=tk.LEFT)
-        self.usuario_combo = ttk.Combobox(row4, values=["Todos"], width=17, state="readonly")
-        self.usuario_combo.pack(side=tk.LEFT, padx=5)
-        self.usuario_combo.current(0)
-        ttk.Label(row4, text="Status:").pack(side=tk.LEFT, padx=(12, 0))
-        self.status_combo = ttk.Combobox(
-            row4, values=["", "Montagem OK", "Mesclagem OK", "Enviado", "Falha no envio",
-                          "Não enviado (manual)", "Montagem Erro", "Salvo", "Falha ao salvar"],
-            width=22, state="readonly")
-        self.status_combo.pack(side=tk.LEFT, padx=5)
-        self.status_combo.current(0)
-        ttk.Label(row4, text="Modo:").pack(side=tk.LEFT, padx=(12, 0))
-        modos = ["", "mesclagem", "capa_marcacao", "envio", "dois_na_folha",
-                 "dois_na_folha_rotacionado", "grampo", "Corta_empilha",
-                 "corta_empilha_rotacionado", "um_na_folha", "um_na_folha_atexco"]
-        self.modo_combo = ttk.Combobox(row4, values=modos, width=27, state="readonly")
-        self.modo_combo.pack(side=tk.LEFT, padx=5)
-        self.modo_combo.current(0)
-
-        btn_frame = ttk.Frame(filtro_frame)
-        btn_frame.pack(fill=tk.X, padx=5, pady=5)
-        self.btn_buscar = ttk.Button(btn_frame, text="🔎 Buscar", command=self.buscar, bootstyle="primary")
-        self.btn_buscar.pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="🧹 Limpar Filtros", command=self.limpar_filtros,
-                   bootstyle="secondary").pack(side=tk.LEFT, padx=5)
-        ttk.Label(btn_frame, text="Mostrar:").pack(side=tk.LEFT, padx=(18, 3))
-        self.limite_combo = ttk.Combobox(btn_frame, values=["100", "500", "1000", "3000"],
-                                        width=6, state="readonly")
-        self.limite_combo.pack(side=tk.LEFT, padx=5)
+        self.lote_entry = campo("Lote", ttk.Entry(filtros, width=12), 1, 0)
+        self.pilha_entry = campo("Pilha", ttk.Entry(filtros, width=12), 1, 1)
+        self.arquivo_entry = campo("Arquivo PDF", ttk.Entry(filtros, width=12), 1, 2)
+        self.tipo_combo = seletor("Tipo", ("Todos", "Capa", "Miolo"), 1, 3)
+        self.operacao_combo = seletor("Operação", ("Todas", "Montagem", "Mesclagem",
+                                        "Envio LPR", "Falha LPR", "Salvo sem envio"), 2, 0)
+        self.status_combo = seletor("Status", ("Todos", "Montagem OK", "Mesclagem OK", "Enviado",
+                                      "Falha no envio", "Timeout no envio", "Não enviado (manual)",
+                                      "Montagem Erro", "Salvo", "Falha ao salvar"), 2, 1)
+        self.modo_combo = seletor("Modo", ("Todos", "mesclagem", "capa_marcacao", "envio",
+                                    "refazer_capa", "refazer_miolo", "dois_na_folha",
+                                    "dois_na_folha_rotacionado", "grampo", "Corta_empilha",
+                                    "corta_empilha_rotacionado", "um_na_folha", "um_na_folha_atexco"), 2, 2)
+        self.limite_combo = seletor("Limite de resultados", ("100", "500", "1000", "3000"), 2, 3)
         self.limite_combo.set("500")
-        self.lbl_estado = ttk.Label(btn_frame, text="Defina os filtros e clique Buscar. O banco não é carregado ao abrir.")
-        self.lbl_estado.pack(side=tk.LEFT, padx=12)
+
+        acoes = ttk.Frame(filtros)
+        acoes.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        self.usar_data = tk.BooleanVar(value=True)
+        ttk.Checkbutton(acoes, text="Filtrar por data", variable=self.usar_data).pack(side=tk.LEFT)
+        self.btn_buscar = ttk.Button(acoes, text="Buscar", command=self.buscar, bootstyle="primary")
+        self.btn_buscar.pack(side=tk.RIGHT)
+        self.btn_limpar = ttk.Button(acoes, text="Limpar filtros", command=self.limpar_filtros,
+                                     bootstyle="secondary-outline")
+        self.btn_limpar.pack(side=tk.RIGHT, padx=(0, 8))
+
+        estado = ttk.Frame(main_frame, padding=(2, 0, 2, 5))
+        estado.pack(fill=tk.X)
+        self.lbl_total_registros = ttk.Label(estado, text="Nenhuma consulta realizada",
+                                              font=("Segoe UI", 9, "bold"))
+        self.lbl_total_registros.pack(side=tk.LEFT)
+        self.lbl_estado = ttk.Label(estado, text="")
+        self.lbl_estado.pack(side=tk.RIGHT)
 
         tree_frame = ttk.Frame(main_frame)
         tree_frame.pack(fill=tk.BOTH, expand=True)
         colunas = ("Data/Hora", "Tipo", "Lote", "Pilha", "Arquivo", "Máquina", "Formato", "Operação",
                    "Qtd", "Cópia", "Situação", "Erro", "Usuário")
-        self.tree = ttk.Treeview(tree_frame, columns=colunas, show="headings", height=14)
+        ordem_visual = ("Data/Hora", "Usuário", "Tipo", "Arquivo", "Máquina", "Situação",
+                        "Qtd", "Lote", "Pilha", "Formato", "Operação", "Cópia", "Erro")
+        self.tree = ttk.Treeview(tree_frame, columns=colunas, displaycolumns=ordem_visual,
+                                 show="headings", height=11)
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
@@ -8787,17 +9911,14 @@ class HistoricoTab(ttk.Frame):
         hsb.grid(row=1, column=0, sticky="ew")
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
-        larguras = [145, 65, 175, 190, 260, 115, 115, 165, 50, 60, 195, 140, 100]
+        larguras = [130, 55, 160, 150, 218, 100, 110, 135, 50, 60, 140, 140, 100]
         for col, larg in zip(colunas, larguras):
             self.tree.heading(col, text=col, command=lambda c=col: self.ordenar_por(c))
             self.tree.column(col, width=larg, minwidth=50)
         self.tree.bind('<Double-1>', self.mostrar_detalhes)
 
-        resumo_frame = ttk.LabelFrame(main_frame, text="📊 Resumo do lote / operação pesquisada", bootstyle="secondary")
+        resumo_frame = ttk.LabelFrame(main_frame, text="Resumo da consulta", bootstyle="secondary")
         resumo_frame.pack(fill=tk.X, pady=(5, 0))
-        self.lbl_total_registros = ttk.Label(resumo_frame, text="Nenhuma consulta realizada",
-                                              font=("Segoe UI", 9, "bold"))
-        self.lbl_total_registros.pack(anchor="w", padx=10, pady=(4, 0))
         self.lbl_capa = ttk.Label(resumo_frame, text="CAPA | Preparadas: — | Mescladas: — | PDFs enviados: — | Capas nos PDFs enviados: —",
                                    font=("Segoe UI", 9, "bold"))
         self.lbl_capa.configure(wraplength=1120, justify=tk.LEFT)
@@ -8810,6 +9931,27 @@ class HistoricoTab(ttk.Frame):
                                   text="'Enviado' = LPR aceitou o trabalho; não confirma impressão física. Totais não misturam montagem e envio.",
                                   font=("Segoe UI", 8))
         self.lbl_nota.pack(anchor="w", padx=10, pady=(0, 4))
+
+    def _usuario_padrao(self):
+        if self.app.conta.admin:
+            return 'Todos'
+        return next(rotulo for rotulo, login in self._opcoes_usuarios.items() if login == self.app.conta.login)
+
+    def atualizar_usuarios(self, usuarios=None):
+        if usuarios is not None:
+            self._usuarios_historico = usuarios
+        anterior = self._opcoes_usuarios.get(self.usuario_combo.get())
+        conta = self.app.conta
+        nomes = dict(self.app.nomes_usuarios)
+        nomes[conta.login] = conta.nome or conta.login
+        for login in self._usuarios_historico:
+            nomes.setdefault(login.lower(), login.lower())
+        logins = sorted(nomes, key=lambda login: (gprint_chave_nome_login(nomes[login]), login))
+        self._opcoes_usuarios = {'Todos': None, **{f'{nomes[login]} · @{login}' if nomes[login] != login
+                                                  else f'@{login}': login for login in logins}}
+        self.usuario_combo.configure(values=tuple(self._opcoes_usuarios))
+        self.usuario_combo.set(next((rotulo for rotulo, login in self._opcoes_usuarios.items()
+                                     if login == anterior), 'Todos'))
 
     def _montar_filtro(self):
         """Cria cláusula WHERE/parametros a partir dos controles, sem acessar o BD."""
@@ -8838,7 +9980,7 @@ class HistoricoTab(ttk.Frame):
             params.append(tipo)
         etapa = self.operacao_combo.get()
         etapas = {"Montagem": ("Montagem OK", "Montagem Erro"), "Mesclagem": ("Mesclagem OK",),
-                  "Envio LPR": ("Enviado",), "Falha LPR": ("Falha no envio",),
+                  "Envio LPR": ("Enviado",), "Falha LPR": GPRINT_FALHAS_ENVIO,
                   "Salvo sem envio": ("Salvo", "Não enviado (manual)", "Falha ao salvar")}
         if etapa in etapas:
             choices = etapas[etapa]
@@ -8848,16 +9990,16 @@ class HistoricoTab(ttk.Frame):
         if maquina and maquina != "Todas":
             filtros.append("maquina = ?")
             params.append(maquina)
-        usuario = self.usuario_combo.get()
-        if usuario and usuario != "Todos":
-            filtros.append("usuario = ?")
+        usuario = self._opcoes_usuarios.get(self.usuario_combo.get())
+        if usuario:
+            filtros.append("usuario = ? COLLATE NOCASE")
             params.append(usuario)
         status = self.status_combo.get().strip()
-        if status:
+        if status and status != "Todos":
             filtros.append("status = ?")
             params.append(status)
         modo = self.modo_combo.get().strip()
-        if modo:
+        if modo and modo != "Todos":
             filtros.append("modo = ?")
             params.append(modo)
         return (' WHERE ' + ' AND '.join(filtros)) if filtros else '', params
@@ -8873,6 +10015,7 @@ class HistoricoTab(ttk.Frame):
             return
         self._busca_em_andamento = True
         self.btn_buscar.configure(state='disabled')
+        self.btn_limpar.configure(state='disabled')
         self.lbl_estado.configure(text="Consultando o histórico…")
         # Queries SQLite e checagem de rede fora da thread de Tkinter.
         threading.Thread(target=self._consultar_em_background,
@@ -8930,6 +10073,7 @@ class HistoricoTab(ttk.Frame):
             return
         self._busca_em_andamento = False
         self.btn_buscar.configure(state='normal')
+        self.btn_limpar.configure(state='normal')
         if not resultado[0]:
             erro = resultado[1]
             self.lbl_estado.configure(text="Não foi possível consultar o histórico.")
@@ -8949,10 +10093,8 @@ class HistoricoTab(ttk.Frame):
                                    "Verifique o diretório 'produção' e, se necessário, INFORME O GUILHERME.",
                                    parent=self)
         if usuarios is not None:
-            anterior = self.usuario_combo.get() or 'Todos'
-            self.usuario_combo.configure(values=['Todos'] + usuarios)
-            self.usuario_combo.set(anterior if anterior in ['Todos'] + usuarios else 'Todos')
-            self._usuarios_carregados = True
+            self.atualizar_usuarios(usuarios)
+            self._usuarios_carregados = origem == 'central'
         self.tree.delete(*self.tree.get_children())
         self.dados = []
         self.dados_brutos = {}
@@ -8992,9 +10134,10 @@ class HistoricoTab(ttk.Frame):
         self.usar_data.set(True)
         for entry in (self.lote_entry, self.pilha_entry, self.arquivo_entry):
             entry.delete(0, tk.END)
+        usuario = self._usuario_padrao()
         for combo, valor in ((self.tipo_combo, 'Todos'), (self.operacao_combo, 'Todas'),
-                             (self.maquina_combo, 'Todas'), (self.usuario_combo, 'Todos'),
-                             (self.status_combo, ''), (self.modo_combo, '')):
+                             (self.maquina_combo, 'Todas'), (self.usuario_combo, usuario),
+                             (self.status_combo, 'Todos'), (self.modo_combo, 'Todos')):
             combo.set(valor)
         self.limite_combo.set('500')
         self.tree.delete(*self.tree.get_children())
@@ -9002,7 +10145,7 @@ class HistoricoTab(ttk.Frame):
         self.lbl_total_registros.configure(text='Nenhuma consulta realizada')
         self.lbl_capa.configure(text='CAPA | Preparadas: — | Mescladas: — | PDFs enviados: — | Capas nos PDFs enviados: —')
         self.lbl_miolo.configure(text='MIOLO | PDFs montados: — | Envios LPR: — | Falhas: —')
-        self.lbl_estado.configure(text='Defina os filtros e clique Buscar.')
+        self.lbl_estado.configure(text="")
 
     def ordenar_por(self, coluna):
         if not self.dados:
@@ -9075,7 +10218,15 @@ if __name__ == "__main__":
 
     if verificar_data_limite():
         root = TkinterDnD.Tk()
+        root.withdraw()
         gprint_aplicar_icone(root)
-        style = Style(theme=CONFIG.get('tema', 'darkly'))
-        app = Application(root)
-        root.mainloop()
+        estilo = Style(theme=CONFIG.get('tema', 'darkly'))
+        acessos = GPrintAcessos()
+        if '--criar-admin' in sys.argv[1:]:
+            try:
+                gprint_configurar_admin(root, acessos)
+            finally:
+                root.destroy()
+        else:
+            gprint_mostrar_login(root, acessos, estilo)
+            root.mainloop()
