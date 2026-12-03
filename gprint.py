@@ -2039,6 +2039,52 @@ class GPrintAcessos:
                 logging.warning('Não foi possível consultar o nome de %s.', linha['login'])
         return nome_base
 
+    @staticmethod
+    def _salvar_preferencias_sql(con, login, valores, banco='main'):
+        con.execute(f"""CREATE TABLE IF NOT EXISTS {banco}.preferencias_usuario (
+            login TEXT PRIMARY KEY, valores TEXT NOT NULL
+        )""")
+        con.execute(f"""INSERT INTO {banco}.preferencias_usuario(login,valores) VALUES (?,?)
+                     ON CONFLICT(login) DO UPDATE SET valores=excluded.valores""",
+                    (login, json.dumps(valores, ensure_ascii=False, allow_nan=False)))
+
+    @staticmethod
+    def _ler_preferencias_sql(con, login, banco='main'):
+        tabela = con.execute(f"""SELECT 1 FROM {banco}.sqlite_schema
+                                 WHERE type='table' AND name='preferencias_usuario'""").fetchone()
+        if not tabela:
+            return {}
+        linha = con.execute(f'SELECT valores FROM {banco}.preferencias_usuario WHERE login=?',
+                            (login,)).fetchone()
+        return gprint_validar_preferencias(json.loads(linha[0])) if linha else {}
+
+    def ler_preferencias(self, conta):
+        with self._conectar() as con:
+            linha = self._validar_conta(con, conta)
+            valores = self._ler_preferencias_sql(con, conta.login)
+        if self._troca_pessoal(linha):
+            with self._conectar(caminho=self._caminho_senha(conta.login)) as con:
+                valores.update(self._ler_preferencias_sql(con, conta.login))
+        return valores
+
+    def salvar_preferencias(self, conta, alteracoes):
+        alteracoes = gprint_validar_preferencias(alteracoes)
+        if conta.admin:
+            with self._conectar(escrita=True) as con:
+                self._validar_conta(con, conta, admin=True)
+                valores = self._ler_preferencias_sql(con, conta.login)
+                self._salvar_preferencias_sql(con, conta.login, valores | alteracoes)
+            return
+        with self._conectar() as con:
+            linha = self._validar_conta(con, conta)
+            if not self._troca_pessoal(linha):
+                raise PermissionError('Peça à Administração Central para habilitar a edição do seu perfil.')
+        with self._conectar(escrita=True, caminho=self._caminho_senha(conta.login)) as con:
+            if self._ler_senha_pessoal(con, linha)[2] != conta.revisao_senha:
+                raise PermissionError('A senha foi alterada. Saia e entre novamente.')
+            valores = self._ler_preferencias_sql(con, conta.login)
+            self._salvar_preferencias_sql(con, conta.login, valores | alteracoes)
+
     def preparar_troca_senha(self, admin, login):
         """Provisiona somente o arquivo que poderá ser alterado pelo operador."""
         login = self._login(login)
@@ -2057,6 +2103,7 @@ class GPrintAcessos:
                 if not self._troca_pessoal(linha):
                     senha.execute('DELETE FROM senha WHERE id=1')
                     senha.execute('DROP TABLE IF EXISTS perfil')
+                    senha.execute('DROP TABLE IF EXISTS preferencias_usuario')
             if not self._tem_coluna_contas(con, 'troca_pessoal'):
                 con.execute('ALTER TABLE contas ADD COLUMN troca_pessoal INTEGER NOT NULL DEFAULT 0')
             con.execute('UPDATE contas SET troca_pessoal=1 WHERE login=?', (login,))
@@ -2302,6 +2349,12 @@ class GPrintAcessos:
                     sal, segredo, _ = self._credencial_vigente(linha)
                     copia.execute('UPDATE contas SET sal=?, segredo=?, nome=?, troca_pessoal=0 WHERE login=?',
                                   (sal, segredo, self._nome_vigente(linha), linha['login']))
+                    login = linha['login']
+                    with self._conectar(caminho=self._caminho_senha(login)) as pessoal:
+                        valores = self._ler_preferencias_sql(origem, login)
+                        valores.update(self._ler_preferencias_sql(pessoal, login))
+                        if valores:
+                            self._salvar_preferencias_sql(copia, login, valores)
 
     def restaurar_backup(self, con, admin):
         """Restaura os acessos na mesma transação dos demais bancos."""
@@ -2353,6 +2406,10 @@ class GPrintAcessos:
                 if login in logins:
                     con.execute('INSERT INTO acessos.limites_miolo(login,max_txt,montagens) VALUES (?,?,?)',
                                 (logins[login], *self._limites_miolo_validos(max_txt, montagens)))
+        for login_origem, login_destino in logins.items():
+            valores = self._ler_preferencias_sql(con, login_origem, 'origem_acessos')
+            if valores:
+                self._salvar_preferencias_sql(con, login_destino, valores, 'acessos')
         con.execute('UPDATE acessos.politica SET hora_saida=? WHERE id=1', (politica[0],))
 
     def salvar_horario(self, admin, hora):
@@ -2670,8 +2727,21 @@ def gprint_mostrar_login(root, acessos, estilo):
         campo.configure(values=())
         painel.pack_forget()
         root.resizable(True, True)
-        conta, horario = dados
+        conta, horario, preferencias = dados
+        CONFIG.update({chave: valor for chave, valor in DEFAULT_CONFIG.items()
+                       if chave != 'montagens_simultaneas_miolo'})
+        CONFIG.update(preferencias)
+        estilo.theme_use(CONFIG['tema'])
         Application(root, conta, acessos, horario, estilo, nomes_usuarios)
+
+    def autenticar_com_preferencias(usuario, segredo):
+        conta, horario = acessos.autenticar(usuario, segredo)
+        try:
+            preferencias = acessos.ler_preferencias(conta)
+        except (ValueError, OSError, sqlite3.Error):
+            logging.exception('Não foi possível carregar as preferências de %s.', conta.login)
+            preferencias = {}
+        return conta, horario, preferencias
 
     def executar(tipo, operacao, mensagem):
         nonlocal aguardando
@@ -2723,7 +2793,7 @@ def gprint_mostrar_login(root, acessos, estilo):
         if not usuario or not credencial:
             estado.set('Selecione o usuário e informe a senha.')
             return
-        executar('login', lambda: acessos.autenticar(usuario, credencial), 'Validando acesso…')
+        executar('login', lambda: autenticar_com_preferencias(usuario, credencial), 'Validando acesso…')
 
     atualizar = ttk.Button(linha_usuario, text='Atualizar lista', command=carregar_usuarios,
                             bootstyle='secondary-outline')
@@ -2804,12 +2874,13 @@ class ConfigTab(ttk.Frame):
             self._cadastro_widget.grid_remove()
 
 class GPrintPreferenciasTab(ttk.Frame):
-    def __init__(self, parent):
+    def __init__(self, parent, app):
         super().__init__(parent)
+        self.app = app
+        self.cores_edicao = {}
         self.setup_ui()
 
     def setup_ui(self):
-        # Preferencias continuam individuais em cada estacao.
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
 
@@ -2969,19 +3040,15 @@ class GPrintPreferenciasTab(ttk.Frame):
         # Carrega as configurações salvas
         self.carregar_configuracoes()
     def atualizar_previews(self):
-        """Reaplica as cores salvas nos previews (chamado após troca de tema)"""
-        if hasattr(self, 'atualizar_preview_cor'):
-            # Pega as cores atuais do CONFIG (já salvas)
-            cor_fosco = CONFIG.get('cor_fosco', (0, 0, 1))    # azul padrão
-            cor_brilho = CONFIG.get('cor_brilho', (1, 0.7, 0)) # laranja
-            self.atualizar_preview_cor('cor_fosco', cor_fosco)
-            self.atualizar_preview_cor('cor_brilho', cor_brilho)
+        for chave, valor in self.cores_edicao.items():
+            self.atualizar_preview_cor(chave, valor)
+
     def carregar_configuracoes(self):
         global CONFIG
         
         # Cores
-        self.atualizar_preview_cor('cor_fosco', CONFIG['cor_fosco'])
-        self.atualizar_preview_cor('cor_brilho', CONFIG['cor_brilho'])
+        self.cores_edicao = {chave: CONFIG[chave] for chave in ('cor_fosco', 'cor_brilho')}
+        self.atualizar_previews()
         
         # Fonte
         self.fonte_entry.delete(0, END)
@@ -3005,7 +3072,7 @@ class GPrintPreferenciasTab(ttk.Frame):
             CONFIG.get("sangria_padrao_miolo", 3)
 )
     def selecionar_cor(self, tipo_cor):
-        cor_atual = CONFIG[tipo_cor]
+        cor_atual = self.cores_edicao[tipo_cor]
         cor_rgb = "#%02x%02x%02x" % (
             int(cor_atual[0] * 255),
             int(cor_atual[1] * 255),
@@ -3020,7 +3087,7 @@ class GPrintPreferenciasTab(ttk.Frame):
         if cor[0]:
             r, g, b = cor[0]
             nova_cor = (r/255, g/255, b/255)
-            CONFIG[tipo_cor] = nova_cor
+            self.cores_edicao[tipo_cor] = nova_cor
             self.atualizar_preview_cor(tipo_cor, nova_cor)   
     def atualizar_preview_cor(self, tipo_cor, cor_rgb):
         cor_hex = "#%02x%02x%02x" % (
@@ -3034,42 +3101,41 @@ class GPrintPreferenciasTab(ttk.Frame):
         else:
             self.cor_brilho_preview.config(bg=cor_hex)   
     def salvar_configuracoes(self):
-        global CONFIG
-        
+        if not self.app.permitir_trabalho():
+            return
         try:
-            CONFIG['fonte'] = self.fonte_entry.get()
-            CONFIG['tamanho_fonte'] = int(self.tamanho_fonte_spin.get())
-            
-            CONFIG['deslocamento_padrao'] = int(self.deslocamento_padrao_spin.get())
-            CONFIG['deslocamento_capa_28x56'] = int(self.deslocamento_capa_spin.get())
-            CONFIG['deslocamento_x'] = float(self.deslocamento_x_spin.get())
+            valores = {
+                **self.cores_edicao,
+                'fonte': self.fonte_entry.get().strip(),
+                'tamanho_fonte': int(self.tamanho_fonte_spin.get()),
+                'deslocamento_padrao': int(self.deslocamento_padrao_spin.get()),
+                'deslocamento_capa_28x56': int(self.deslocamento_capa_spin.get()),
+                'deslocamento_x': float(self.deslocamento_x_spin.get()),
+                'sangria_padrao_miolo': float(self.sangria_padrao_spin.get().strip().replace(',', '.')),
+            }
+            self.app.acessos.salvar_preferencias(self.app.conta, valores)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Preferências', str(erro), parent=self)
+            return
+        CONFIG.update(valores)
+        messagebox.showinfo('GPrint - Preferências', 'Preferências salvas no seu perfil.', parent=self)
 
-            # Sangria de miolo: salva em milímetros, inclusive valores decimais.
-            sangria_texto = self.sangria_padrao_spin.get().strip().replace(",", ".")
-            nova_sangria = float(sangria_texto)
-            if not math.isfinite(nova_sangria) or not (0 <= nova_sangria <= 20):
-                raise ValueError("Sangria deve estar entre 0 e 20 mm")
-            CONFIG['sangria_padrao_miolo'] = nova_sangria
-
-            if salvar_configuracoes(CONFIG):
-                messagebox.showinfo("Sucesso", "Configurações salvas com sucesso!")
-            else:
-                messagebox.showerror("Erro", "Não foi possível salvar as configurações.")
-                
-        except ValueError as e:
-            messagebox.showerror("Erro", f"Valor inválido: {e}")   
     def restaurar_padroes(self):
-        global CONFIG
-        
-        if messagebox.askyesno(
-            "Confirmar",
-            "Deseja restaurar as preferências gerais para os valores padrão?"
+        if not self.app.permitir_trabalho() or not messagebox.askyesno(
+            'GPrint - Preferências', 'Restaurar os padrões do seu perfil?', parent=self
         ):
-            montagens = obter_montagens_simultaneas_miolo()
-            CONFIG = dict(DEFAULT_CONFIG, montagens_simultaneas_miolo=montagens)
-            self.carregar_configuracoes()
-            salvar_configuracoes(CONFIG)
-            messagebox.showinfo("Sucesso", "Configurações padrão restauradas!")           
+            return
+        valores = {chave: valor for chave, valor in DEFAULT_CONFIG.items()
+                   if chave != 'montagens_simultaneas_miolo'}
+        try:
+            self.app.acessos.salvar_preferencias(self.app.conta, valores)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('GPrint - Preferências', str(erro), parent=self)
+            return
+        CONFIG.update(valores)
+        self.app.tema_atual.set(CONFIG['tema'])
+        self.app.style.theme_use(CONFIG['tema'])
+        self.carregar_configuracoes()
 
 
 class GPrintMontagensTab(ttk.Frame):
@@ -3745,11 +3811,7 @@ class MioloTab(ttk.Frame):
             lote = "desconhecido"
             pilha = "desconhecido"
 
-        # ===== NOME DO USUÁRIO DO WINDOWS =====
-        try:
-            usuario = os.getlogin()
-        except:
-            usuario = self.app.conta.login
+        usuario = self.app.conta.login
 
         self.log(f"\n{'='*50}", "INFO")
         self.log(f"🚀 INICIANDO PROCESSAMENTO", "INFO")
@@ -3865,9 +3927,11 @@ class MioloTab(ttk.Frame):
                         job_name = p["NOMEFIC"]
                 
 
+                    cliente_envio = gprint_identificar_cliente(p['IDENTIFIC'], p['CAMINHO'], lote)
                     # ===== REGISTRO DE MONTAGEM COM SUCESSO =====
                     dados_montagem = {
                         'lote': lote,
+                        'cliente': cliente_envio,
                         'pilha': pilha,
                         'arquivo': os.path.basename(output_path),
                         'maquina': impressora_selecionada,
@@ -3888,7 +3952,7 @@ class MioloTab(ttk.Frame):
                 
                     copias_a_conferir = 0
                     # Loop de envios (ou salvamentos)
-                    cliente_envio = gprint_identificar_cliente(p['IDENTIFIC'], p['CAMINHO'], lote)
+
                     for envio_idx in range(qtd_envios):
                         copia_num = envio_idx + 1
 
@@ -5798,6 +5862,8 @@ class Application:
         self.atualizar_log_queue()
         self.root.protocol('WM_DELETE_WINDOW', lambda: self.solicitar_saida('fechar'))
         self.root.after(1000, self._monitorar_sessao)
+        self._thread_historico = None
+        self.root.after(45_000, self._sincronizar_historico_periodicamente)
 
         # Caminhos do banco SQLite (mesmo usado pelo Miolo)
         self.log_db_path = GPRINT_BANCO_HISTORICO
@@ -5808,6 +5874,19 @@ class Application:
             target=gprint_verificar_banco_no_inicio,
             args=(self.log_db_path, self.root), daemon=True
         ).start())
+
+    def _sincronizar_historico_periodicamente(self):
+        def sincronizar():
+            try:
+                if gprint_contar_pendentes():
+                    gprint_sincronizar_pendentes(self.log_db_path, root=self.root)
+            except (OSError, sqlite3.Error):
+                logging.exception('Não foi possível consultar a fila local de histórico.')
+
+        if self._thread_historico is None or not self._thread_historico.is_alive():
+            self._thread_historico = threading.Thread(target=sincronizar, daemon=True)
+            self._thread_historico.start()
+        self.root.after(45_000, self._sincronizar_historico_periodicamente)
 
     def atualizar_horario_saida(self, horario):
         self.limite_sessao = gprint_proxima_saida(self.inicio_sessao, horario)
@@ -5974,7 +6053,7 @@ class Application:
 
     # ==================== INTERFACE GRÁFICA ====================
     def setup_ui(self):
-        self.root.title("GPrint V15")
+        self.root.title("GPrint V16")
         self.root.geometry("900x700")
         self.root.minsize(800, 600)
         self.root.state('zoomed')
@@ -6347,9 +6426,13 @@ class Application:
                         grupo.append((chave, linha, marcado))
                         self.registrar_log_sqlite(self._dados_capa(
                             chave[0], linha['ARQUIVO'], fila, linha['QTD'], usuario,
-                            'capa_marcacao', 'Montagem OK', montagem_ok=1))
+                            'capa_marcacao', 'Montagem OK', montagem_ok=1,
+                            identific=linha['IDENTIFIC']))
                     except Exception as erro:
                         falhas_preparo.append((restantes.pop(chave), str(erro)))
+                        self.registrar_log_sqlite(self._dados_capa(
+                            chave[0], linha['ARQUIVO'], linha['FILACOLOR'], linha['QTD'], usuario,
+                            'capa_marcacao', 'Montagem Erro', erro=str(erro), identific=linha['IDENTIFIC']))
                     self.root.after(0, self.atualizar_progresso_ui, 80 * indice / total,
                                     f"Preparando capas: {indice}/{total}")
 
@@ -6369,6 +6452,9 @@ class Application:
                             raise
                     except Exception as erro:
                         falhas_preparo.extend((linha, str(erro)) for _, linha, _ in itens)
+                        self.registrar_log_sqlite(self._dados_capa(
+                            txt, identific, fila, quantidade, usuario, 'mesclagem', 'Mesclagem Erro',
+                            erro=str(erro), identific=identific))
                         for chave, _, _ in itens:
                             restantes.pop(chave)
                         continue
@@ -6378,13 +6464,14 @@ class Application:
                     montados += 1
                     self.adicionar_log(f"PDF gerado: {destino} | Fila: {fila} | Capas: {quantidade}")
                     self.registrar_log_sqlite(self._dados_capa(
-                        txt, os.path.basename(destino), fila, quantidade, usuario, 'mesclagem', 'Mesclagem OK'))
+                        txt, os.path.basename(destino), fila, quantidade, usuario, 'mesclagem', 'Mesclagem OK',
+                        identific=identific))
                     titulo = f'{identific}_CAPAS_{quantidade}' if identific else f'CAPAS_{quantidade}'
                     if fila.upper().endswith('_FV'):
                         titulo += '_FV'
                     job = f'{titulo}.pdf'
                     dados = self._dados_capa(txt, os.path.basename(destino), fila, quantidade, usuario,
-                                             'envio', 'Não enviado (manual)', copia='1/1',
+                                             'envio', 'Não enviado (manual)', copia='1/1', identific=identific,
                                              cliente=gprint_identificar_cliente(identific, itens[0][1]['CAMINHO'],
                                                                                os.path.dirname(txt)))
                     item = {'pdf': destino, 'job': job, 'log': dados, 'copia': 1, 'total_envios': 1,
@@ -6393,6 +6480,7 @@ class Application:
                         if self.cancelamento_capa.is_set():
                             item['situacao'] = 'reenviar'
                             dados.update(status='Envio cancelado', erro='Envio não iniciado após cancelamento.')
+                            self.registrar_log_sqlite(dados)
                         else:
                             enviados += self._enviar_capa_pendente(item)
                         if item['situacao'] != 'aceito':
@@ -6410,9 +6498,13 @@ class Application:
             self.root.after(0, self._finalizar_lote_capa, sessao, montados, enviados,
                             list(restantes.values()), falhas_preparo, falhas_txt, falhas_envio)
 
-    def _dados_capa(self, txt, arquivo, fila, quantidade, usuario, modo, status, **campos):
+    def _dados_capa(self, txt, arquivo, fila, quantidade, usuario, modo, status, *, identific='', **campos):
+        pilha = os.path.splitext(os.path.basename(txt))[0]
+        original = gprint_pilha_capa(identific)
+        if original and original != gprint_pilha_capa(pilha):
+            pilha = f'{pilha} | PILHA {original}'
         return dict({
-            'lote': os.path.dirname(txt), 'pilha': os.path.splitext(os.path.basename(txt))[0],
+            'lote': os.path.dirname(txt), 'pilha': pilha,
             'arquivo': arquivo, 'formato': fila, 'quantidade': quantidade, 'usuario': usuario,
             'maquina': self.maquina_capa_execucao, 'ip': self.ip_capa_execucao,
             'modo': modo, 'status': status, 'montagem_ok': 0, 'envio_ok': 0, 'erro': '', 'copia': '',
@@ -6610,9 +6702,18 @@ class Application:
         self.root.config(menu=menubar)
     
     def mudar_tema(self):
-        self.style.theme_use(self.tema_atual.get())
-        CONFIG['tema'] = self.tema_atual.get()
-        salvar_configuracoes(CONFIG)
+        tema = self.tema_atual.get()
+        try:
+            if not self.permitir_trabalho():
+                self.tema_atual.set(CONFIG['tema'])
+                return
+            self.acessos.salvar_preferencias(self.conta, {'tema': tema})
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            self.tema_atual.set(CONFIG['tema'])
+            messagebox.showerror('GPrint - Tema', str(erro), parent=self.root)
+            return
+        self.style.theme_use(tema)
+        CONFIG['tema'] = tema
         self.aplicar_cores_tema()
         messagebox.showinfo("Tema Alterado", f"Tema mudado para: {self.tema_atual.get().capitalize()}")
     
@@ -6675,7 +6776,7 @@ class Application:
         tk.Label(main, text="Montagem e fluxo de produção gráfica",
                  font=("Segoe UI", 10), bg="#101a2d", fg="#8ebcff").pack()
 
-        versao_badge = tk.Label(main, text="VERSÃO 15.0", font=("Segoe UI", 9, "bold"),
+        versao_badge = tk.Label(main, text="VERSÃO 16.0", font=("Segoe UI", 9, "bold"),
                                 bg="#1d4ed8", fg="#ffffff", padx=13, pady=6)
         versao_badge.pack(pady=(14, 18))
 
@@ -6714,33 +6815,43 @@ class Application:
         about_window.bind("<Escape>", lambda _event: about_window.destroy())
         about_window.grab_set()
         about_window.focus_set()
+def gprint_validar_preferencias(valores):
+    if not isinstance(valores, dict):
+        raise ValueError('Preferências inválidas.')
+    resultado = {}
+    for chave, valor in valores.items():
+        if chave not in DEFAULT_CONFIG or chave == 'montagens_simultaneas_miolo':
+            continue
+        if chave in ('cor_fosco', 'cor_brilho'):
+            valido = (isinstance(valor, (list, tuple)) and len(valor) == 3
+                      and all(type(canal) in (int, float) and 0 <= canal <= 1 for canal in valor))
+        elif chave == 'tema':
+            valido = valor in (*TEMAS_CLAROS, *TEMAS_ESCUROS)
+        elif chave == 'fonte':
+            valido = isinstance(valor, str) and 0 < len(valor.strip()) <= 100
+        else:
+            valido = type(valor) in (int, float) and math.isfinite(valor) and abs(valor) <= 10_000
+            if chave == 'sangria_padrao_miolo':
+                valido = valido and 0 <= valor <= 20
+            elif chave == 'tamanho_fonte':
+                valido = valido and type(valor) is int and valor > 0
+        if not valido:
+            raise ValueError(f'Preferência inválida: {chave}.')
+        resultado[chave] = valor
+    return resultado
+
+
 def carregar_configuracoes():
     try:
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, 'r') as f:
-                config = json.load(f)
-                # Converter cores de string para tupla
-                if isinstance(config.get('cor_fosco'), str):
-                    config['cor_fosco'] = eval(config['cor_fosco'])
-                if isinstance(config.get('cor_brilho'), str):
-                    config['cor_brilho'] = eval(config['cor_brilho'])
-                return config
-    except Exception as e:
-        logging.error(f"Erro ao carregar configurações: {e}")
-    
+                valor = json.load(f).get('montagens_simultaneas_miolo', 1)
+                return dict(DEFAULT_CONFIG, montagens_simultaneas_miolo=valor)
+    except (ValueError, OSError, AttributeError) as erro:
+        logging.warning('Não foi possível carregar a configuração da estação: %s', erro)
     return DEFAULT_CONFIG.copy()
-def salvar_configuracoes(config):
-    try:
-        config_to_save = config.copy()
-        config_to_save['cor_fosco'] = str(config['cor_fosco'])
-        config_to_save['cor_brilho'] = str(config['cor_brilho'])
-        
-        with open(CONFIG_FILE, 'w') as f:
-            json.dump(config_to_save, f, indent=4)
-        return True
-    except Exception as e:
-        logging.error(f"Erro ao salvar configurações: {e}")
-        return False
+
+
 def verificar_data_limite():
     try:
         data_limite = datetime.strptime(DATA_LIMITE, "%d/%m/%Y")
@@ -9424,19 +9535,23 @@ GPRINT_MODOS_MIOLO_HISTORICO = (
 )
 
 
+GPRINT_MODOS_CAPA_HISTORICO = ('capa_marcacao', 'mesclagem', 'envio', 'refazer_capa')
+
+
 def gprint_material_historico(pilha, arquivo, modo):
-    """O TXT de origem tem prioridade sobre nomes de arquivos e modos."""
+    """Identifica a operação registrada, com fallback para registros sem modo."""
+    modo = str(modo or '').strip().lower()
+    if modo in GPRINT_MODOS_CAPA_HISTORICO:
+        return 'Capa'
+    if modo in (item.lower() for item in GPRINT_MODOS_MIOLO_HISTORICO):
+        return 'Miolo'
     origem = str(pilha or '').upper()
     if 'UICLAP_MIOLO_' in origem:
         return 'Miolo'
     if 'UICLAP_CAPA_' in origem:
         return 'Capa'
-    if modo in ('capa_marcacao', 'mesclagem', 'envio', 'refazer_capa'):
-        return 'Capa'
-    if modo in GPRINT_MODOS_MIOLO_HISTORICO:
-        return 'Miolo'
     arquivo = str(arquivo or '').upper()
-    if '-MIOLO-' in arquivo or 'MIOLO_' in arquivo:
+    if '-MIOLO-' in arquivo or '- MIOLO -' in arquivo or 'MIOLO_' in arquivo:
         return 'Miolo'
     if '-CAPA-' in arquivo or 'CAPA_' in arquivo:
         return 'Capa'
@@ -9497,6 +9612,30 @@ def gprint_situacao_historico(status, material, maquina, copia):
     return rotulos.get(str(status or ''), str(status or ''))
 
 
+def gprint_pilha_capa(texto):
+    grupo = re.search(r'(?<![a-z0-9])pilha[ _-]+([a-z]+[0-9]*)(?![a-z0-9])',
+                      (texto or '').rsplit(' | ', 1)[-1], re.IGNORECASE)
+    return grupo[1].upper() if grupo else ''
+
+
+def gprint_numero_lote(texto, numero):
+    return bool(re.search(rf'(?<![0-9]){re.escape(numero)}(?![0-9])', texto or ''))
+
+
+def gprint_pdfs_finais_capa(eventos):
+    """Recebe eventos do mais recente para o mais antigo."""
+    grupos = {}
+    for registro in eventos:
+        _, lote, pilha, pdf, maquina, _, fila, modo, _, status, *_ = registro
+        chave = (lote, pilha, pdf, maquina, fila)
+        grupo = grupos.setdefault(chave, {'ultimo': registro, 'mesclagem': None, 'aceito': None})
+        if modo == 'mesclagem' and status == 'Mesclagem OK' and grupo['mesclagem'] is None:
+            grupo['mesclagem'] = registro
+        if modo == 'envio' and status == 'Enviado' and grupo['aceito'] is None:
+            grupo['aceito'] = registro
+    return list(grupos.values())
+
+
 def gprint_resumo_historico_agrupado(grupos):
     """Resumo de operações obtido por SQL agrupado, sem LIMIT da tabela visual.
 
@@ -9511,7 +9650,8 @@ def gprint_resumo_historico_agrupado(grupos):
         'capa_preparadas': 0,
         'capa_mescladas': 0, 'capa_pdfs_mesclados': 0,
         'capa_pdfs_enviados': 0, 'capa_capas_enviadas': 0,
-        'capa_falhas_lpr': 0,
+        'capa_falhas_lpr': 0, 'capa_arquivos_ok': 0, 'capa_arquivos_erro': 0,
+        'capa_erros_mesclagem': 0,
         'miolo_pdfs_montados': 0, 'miolo_envios_lpr': 0,
         'miolo_falhas_lpr': 0, 'miolo_pdfs_salvos': 0,
         'outros': 0,
@@ -9524,6 +9664,11 @@ def gprint_resumo_historico_agrupado(grupos):
         if material == 'Capa':
             if status == 'Montagem OK':
                 r['capa_preparadas'] += quantidade
+                r['capa_arquivos_ok'] += eventos
+            elif status == 'Montagem Erro':
+                r['capa_arquivos_erro'] += eventos
+            elif status == 'Mesclagem Erro':
+                r['capa_erros_mesclagem'] += eventos
             elif status == 'Mesclagem OK':
                 r['capa_mescladas'] += quantidade
                 r['capa_pdfs_mesclados'] += eventos
@@ -9549,13 +9694,15 @@ def gprint_resumo_historico_agrupado(grupos):
 
 def gprint_tipo_historico_sql():
     """Classificacao no SQL, compativel com a exibicao de eventos antigos."""
-    modos_miolo = ','.join(f"'{modo}'" for modo in GPRINT_MODOS_MIOLO_HISTORICO)
+    modos_capa = ','.join(f"'{modo}'" for modo in GPRINT_MODOS_CAPA_HISTORICO)
+    modos_miolo = ','.join(f"'{modo.lower()}'" for modo in GPRINT_MODOS_MIOLO_HISTORICO)
     return ("CASE "
+            f"WHEN lower(trim(modo)) IN ({modos_capa}) THEN 'Capa' "
+            f"WHEN lower(trim(modo)) IN ({modos_miolo}) THEN 'Miolo' "
             "WHEN instr(upper(coalesce(pilha,'')), 'UICLAP_MIOLO_') > 0 THEN 'Miolo' "
             "WHEN instr(upper(coalesce(pilha,'')), 'UICLAP_CAPA_') > 0 THEN 'Capa' "
-            "WHEN modo IN ('capa_marcacao','mesclagem','envio','refazer_capa') THEN 'Capa' "
-            f"WHEN modo IN ({modos_miolo}) THEN 'Miolo' "
             "WHEN instr(upper(coalesce(arquivo,'')), '-MIOLO-') > 0 "
+            "OR instr(upper(coalesce(arquivo,'')), '- MIOLO -') > 0 "
             "OR instr(upper(coalesce(arquivo,'')), 'MIOLO_') > 0 THEN 'Miolo' "
             "WHEN instr(upper(coalesce(arquivo,'')), '-CAPA-') > 0 "
             "OR instr(upper(coalesce(arquivo,'')), 'CAPA_') > 0 THEN 'Capa' "
@@ -9596,16 +9743,36 @@ class GPrintProducaoSemanal:
     envios_miolo: int
     maquina: str
     cliente: str
+    miolo_pb: int = 0
+    miolo_colorido: int = 0
+    miolo_sem_tipo: int = 0
+    capas_preparadas: int = 0
+    pdfs_capas_mesclados: int = 0
+    pdfs_miolo_montados: int = 0
 
     @property
     def envios(self):
         return self.envios_capa + self.envios_miolo
 
 
-def gprint_comparar_producao(caminho, logins, inicio, fim):
-    """Reúne os envios de capa e miolo da mesma semana para todos os perfis."""
+def gprint_cor_miolo(formato, pilha='', arquivo=''):
+    for origem in (formato, pilha, arquivo):
+        texto = str(origem or '').upper()
+        pb = re.search(r'(?<![A-Z0-9])(?:P[ _/&-]*B|PRETO[ _-]+E[ _-]+BRANCO|1\s*[X×/]\s*[01]|MONO)(?![A-Z0-9])', texto)
+        cor = re.search(r'(?<![A-Z0-9])(?:CL|CORES?|COLOR(?:IDO)?|CMYK|4\s*[X×/]\s*[014])(?![A-Z0-9])', texto)
+        if pb and cor:
+            return 'Sem classificação'
+        if pb or cor:
+            return 'PB' if pb else 'Colorido'
+    return 'Sem classificação'
+
+
+def gprint_comparar_producao(caminho, logins, inicio, fim, *, categoria='Todos',
+                            filtro_maquina='Todas', opcoes_maquinas=None, incluir_anteriores=False):
+    """Reúne os dados da semana por operador, material e etapa de produção."""
     gprint_checar_banco_central(caminho)
-    totais = {login: [0, 0, 0] for login in logins}
+    totais = {login: [0] * 9 for login in logins}
+    indice_miolo = {'PB': 3, 'Colorido': 4, 'Sem classificação': 5}
     maquinas = {login: {} for login in logins}
     clientes = {login: {} for login in logins}
     tipo = gprint_tipo_historico_sql()
@@ -9613,35 +9780,69 @@ def gprint_comparar_producao(caminho, logins, inicio, fim):
                                  uri=True, timeout=10)) as conexao:
         colunas = {c[1] for c in conexao.execute('PRAGMA table_info(logs)')}
         cliente_sql = 'cliente' if 'cliente' in colunas else "''"
+        aceite_sql = ' OR envio_ok = 1' if 'envio_ok' in colunas else ''
+        etapa = ("CASE WHEN lower(trim(status)) = 'enviado'" + aceite_sql +
+                 " THEN 'envio' WHEN status = 'Montagem OK' THEN 'montagem'"
+                 " WHEN status = 'Mesclagem OK' THEN 'mesclagem' END")
         grupos = conexao.execute(f"""
-            SELECT lower(usuario) AS login, maquina, {tipo} AS material, modo,
-                   {cliente_sql} AS cliente_registrado, lote, pilha, arquivo, COUNT(*),
+            SELECT lower(trim(usuario)) AS login, maquina, {tipo} AS material, lower(trim(modo)),
+                   {cliente_sql} AS cliente_registrado, lote, pilha, arquivo, formato, {etapa}, COUNT(*),
                    COALESCE(SUM(CASE WHEN quantidade > 0 THEN quantidade ELSE 0 END), 0)
-            FROM logs WHERE data_hora >= ? AND data_hora < ? AND status = 'Enviado'
-            GROUP BY login, maquina, material, modo, cliente_registrado, lote, pilha, arquivo
+            FROM logs WHERE data_hora >= ? AND data_hora < ?
+                AND (lower(trim(status)) = 'enviado'{aceite_sql} OR status IN ('Montagem OK', 'Mesclagem OK'))
+            GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
         """, (inicio.isoformat(), fim.isoformat()))
-        for login, maquina, material, modo, registrado, lote, pilha, arquivo, envios, unidades in grupos:
-            if login not in totais or material not in ('Capa', 'Miolo'):
+        for login, maquina, material, modo, registrado, lote, pilha, arquivo, formato, etapa, eventos, unidades in grupos:
+            if material not in ('Capa', 'Miolo'):
                 continue
+            rotulo_maquina = gprint_nome_equipamento(maquina).strip()
+            if opcoes_maquinas is not None and rotulo_maquina:
+                opcoes_maquinas.add(rotulo_maquina)
+            if filtro_maquina != 'Todas' and filtro_maquina.casefold() != rotulo_maquina.casefold():
+                continue
+            cor = gprint_cor_miolo(formato, pilha, arquivo) if material == 'Miolo' else ''
+            if categoria not in ('Todos', material, cor):
+                continue
+            login = login or ''
+            if login not in totais:
+                if not incluir_anteriores:
+                    continue
+                login = login or '(sem usuário no registro)'
+                totais.setdefault(login, [0] * 9)
+                maquinas.setdefault(login, {})
+                clientes.setdefault(login, {})
             valores = totais[login]
+            if etapa == 'montagem':
+                if material == 'Capa':
+                    valores[6] += unidades
+                else:
+                    valores[8] += eventos
+                continue
+            if etapa == 'mesclagem':
+                if material == 'Capa':
+                    valores[7] += eventos
+                continue
+            if etapa != 'envio':
+                continue
             if material == 'Capa':
-                valores[0] += envios
+                valores[0] += eventos
                 if modo in ('envio', 'refazer_capa'):
                     valores[1] += unidades
             else:
-                valores[2] += envios
+                valores[2] += eventos
+                valores[indice_miolo[cor]] += eventos
             cliente = (gprint_identificar_cliente(registrado) or str(registrado or '').strip()
                        or gprint_identificar_cliente(arquivo, lote, pilha))
-            for nome, contagem in ((gprint_nome_equipamento(maquina).strip(), maquinas[login]),
+            for nome, contagem in ((rotulo_maquina, maquinas[login]),
                                    (cliente, clientes[login])):
                 if nome:
                     rotulo, acumulado = contagem.get(nome.casefold(), (nome, 0))
-                    contagem[nome.casefold()] = (rotulo, acumulado + envios)
+                    contagem[nome.casefold()] = (rotulo, acumulado + eventos)
 
     def mais_usado(contagem):
         return min(contagem.values(), key=lambda item: (-item[1], item[0].casefold()), default=('—', 0))[0]
 
-    return {login: GPrintProducaoSemanal(*valores, mais_usado(maquinas[login]), mais_usado(clientes[login]))
+    return {login: GPrintProducaoSemanal(*valores[:3], mais_usado(maquinas[login]), mais_usado(clientes[login]), *valores[3:])
             for login, valores in totais.items()}
 
 
@@ -9668,7 +9869,7 @@ class GPrintPerfilTab(ttk.Frame):
         abas.pack(fill='both', expand=True)
         visao = ttk.Frame(abas, padding=12)
         abas.add(visao, text='Visão geral')
-        self.preferencias = GPrintPreferenciasTab(abas)
+        self.preferencias = GPrintPreferenciasTab(abas, app)
         abas.add(self.preferencias, text='Preferências pessoais')
         visao.columnconfigure(0, weight=1)
         visao.rowconfigure(3, weight=1)
@@ -9699,6 +9900,15 @@ class GPrintPerfilTab(ttk.Frame):
         ttk.Label(controle, textvariable=self.periodo, font=('Segoe UI', 12, 'bold')).pack(side='left')
         self.carregar_btn = ttk.Button(controle, text='Carregar', command=self.consultar, bootstyle='primary')
         self.carregar_btn.pack(side='right')
+        self.maquina_filtro = ttk.Combobox(controle, state='readonly', width=14, values=('Todas',))
+        self.maquina_filtro.set('Todas')
+        self.maquina_filtro.pack(side='right', padx=(4, 10))
+        ttk.Label(controle, text='Máquina').pack(side='right')
+        self.categoria_filtro = ttk.Combobox(controle, state='readonly', width=18,
+            values=('Todos', 'Capa', 'Miolo', 'PB', 'Colorido', 'Sem classificação'))
+        self.categoria_filtro.set('Todos')
+        self.categoria_filtro.pack(side='right', padx=(4, 10))
+        ttk.Label(controle, text='Produção').pack(side='right')
         self._mostrar_periodo(*gprint_semana_perfil(date.today()))
 
         cartoes = ttk.Frame(visao)
@@ -9724,7 +9934,10 @@ class GPrintPerfilTab(ttk.Frame):
         painel.rowconfigure(0, weight=1)
         colunas = (
             ('posicao', 'Pos.', 42), ('usuario', 'Usuário', 130), ('total', 'Total', 64),
-            ('capa', 'Envios capa', 84), ('unidades', 'Capas (unid.)', 85), ('miolo', 'Envios miolo', 90),
+            ('capa', 'Envios capa', 84), ('unidades', 'Capas enviadas', 105), ('miolo', 'Envios miolo', 90),
+            ('preparadas', 'Capas preparadas', 115), ('mesclados', 'PDFs de capa mesclados', 150),
+            ('montados', 'PDFs de miolo montados', 153),
+            ('pb', 'Miolo PB', 72), ('colorido', 'Colorido', 72), ('sem_tipo', 'Sem classificação', 108),
             ('maquina', 'Máquina mais usada', 126), ('cliente', 'Cliente mais enviado', 132),
         )
         self.tabela = ttk.Treeview(painel, columns=[c[0] for c in colunas], show='headings', height=8)
@@ -9769,6 +9982,8 @@ class GPrintPerfilTab(ttk.Frame):
             indicador.set('—')
         conta = self.app.conta
         caminho = self.app.log_db_path
+        categoria = self.categoria_filtro.get()
+        maquina = self.maquina_filtro.get()
         inicio, fim = gprint_semana_perfil(date.today())
         self._mostrar_periodo(inicio, fim)
 
@@ -9776,12 +9991,15 @@ class GPrintPerfilTab(ttk.Frame):
             try:
                 perfis = {perfil.login: perfil for perfil in self.app.acessos.listar_perfis(conta)}
                 perfis[conta.login] = conta
-                dados = gprint_comparar_producao(caminho, perfis, inicio, fim)
-            except (GPrintBancoIndisponivel, OSError, sqlite3.Error):
+                opcoes = set()
+                dados = gprint_comparar_producao(caminho, perfis, inicio, fim,
+                    categoria=categoria, filtro_maquina=maquina, opcoes_maquinas=opcoes,
+                    incluir_anteriores=True)
+            except (GPrintBancoIndisponivel, OSError, sqlite3.Error, ValueError):
                 logging.exception('Não foi possível consultar a produção da semana.')
                 self._resposta.put(None)
                 return
-            self._resposta.put((perfis, dados))
+            self._resposta.put((perfis, dados, opcoes, categoria, maquina))
 
         threading.Thread(target=consultar_em_background, daemon=True).start()
         self.after(100, self._mostrar_resultado)
@@ -9797,22 +10015,32 @@ class GPrintPerfilTab(ttk.Frame):
         if resultado is None:
             self.estado.set('Consulta indisponível. Verifique a rede e clique em Carregar novamente.')
             return
-        perfis, dados = resultado
+        perfis, dados, opcoes, categoria, maquina = resultado
+        nomes_maquinas = {nome.casefold(): nome for nome in sorted(opcoes)}
+        maquinas = ('Todas', *(nomes_maquinas[chave] for chave in sorted(nomes_maquinas)))
+        self.maquina_filtro.configure(values=maquinas)
+        selecionada = self.maquina_filtro.get()
+        self.maquina_filtro.set(nomes_maquinas.get(selecionada.casefold(), 'Todas'))
         meu_login = self.app.conta.login
         meu = dados[meu_login]
         for indicador, valor in zip(self.indicadores, (meu.envios_capa, meu.capas, meu.envios_miolo,
                                                       meu.maquina, meu.cliente)):
             indicador.set(f'{valor:,}'.replace(',', '.') if isinstance(valor, int) else valor)
-        for login, posicao in gprint_ranking_producao(dados):
-            perfil = self.app.conta if login == meu_login else perfis[login]
-            nome = perfil.nome or login
+        ranking = gprint_ranking_producao({login: dados[login] for login in perfis})
+        anteriores = gprint_ranking_producao({login: producao for login, producao in dados.items()
+                                              if login not in perfis})
+        for login, posicao in (*ranking, *((login, None) for login, _ in anteriores)):
+            perfil = self.app.conta if login == meu_login else perfis.get(login)
+            nome = (perfil.nome or login) if perfil else f'{login} (histórico)'
             if login == meu_login:
                 nome += ' (você)'
             producao = dados[login]
             self.tabela.insert('', 'end', values=(f'{posicao}º' if posicao else '—', nome, producao.envios,
                                producao.envios_capa, producao.capas, producao.envios_miolo,
+                               producao.capas_preparadas, producao.pdfs_capas_mesclados, producao.pdfs_miolo_montados,
+                               producao.miolo_pb, producao.miolo_colorido, producao.miolo_sem_tipo,
                                producao.maquina, producao.cliente))
-        self.estado.set(f'Carregado às {datetime.now():%H:%M}  ·  Posição pelo total de envios de capa e miolo.')
+        self.estado.set(f'Carregado às {datetime.now():%H:%M}  ·  {categoria} / {maquina}  ·  Envios aceitos registrados no banco central.')
 
 
 class HistoricoTab(ttk.Frame):
@@ -9865,9 +10093,10 @@ class HistoricoTab(ttk.Frame):
         self.pilha_entry = campo("Pilha", ttk.Entry(filtros, width=12), 1, 1)
         self.arquivo_entry = campo("Arquivo PDF", ttk.Entry(filtros, width=12), 1, 2)
         self.tipo_combo = seletor("Tipo", ("Todos", "Capa", "Miolo"), 1, 3)
-        self.operacao_combo = seletor("Operação", ("Todas", "Montagem", "Mesclagem",
-                                        "Envio LPR", "Falha LPR", "Salvo sem envio"), 2, 0)
-        self.status_combo = seletor("Status", ("Todos", "Montagem OK", "Mesclagem OK", "Enviado",
+        self.operacao_combo = seletor("Operação", ("Todas", "PDFs finais de capa", "Capas individuais",
+                                        "Todos os eventos", "Montagem", "Mesclagem", "Envio LPR",
+                                        "Falha LPR", "Salvo sem envio"), 2, 0)
+        self.status_combo = seletor("Status", ("Todos", "Montagem OK", "Mesclagem OK", "Mesclagem Erro", "Enviado",
                                       "Falha no envio", "Timeout no envio", "Não enviado (manual)",
                                       "Montagem Erro", "Salvo", "Falha ao salvar"), 2, 1)
         self.modo_combo = seletor("Modo", ("Todos", "mesclagem", "capa_marcacao", "envio",
@@ -9899,9 +10128,9 @@ class HistoricoTab(ttk.Frame):
         tree_frame.pack(fill=tk.BOTH, expand=True)
         colunas = ("Data/Hora", "Tipo", "Lote", "Pilha", "Arquivo", "Máquina", "Formato", "Operação",
                    "Qtd", "Cópia", "Situação", "Erro", "Usuário")
-        ordem_visual = ("Data/Hora", "Usuário", "Tipo", "Arquivo", "Máquina", "Situação",
-                        "Qtd", "Lote", "Pilha", "Formato", "Operação", "Cópia", "Erro")
-        self.tree = ttk.Treeview(tree_frame, columns=colunas, displaycolumns=ordem_visual,
+        self.ordem_visual = ("Data/Hora", "Usuário", "Tipo", "Arquivo", "Máquina", "Situação",
+                             "Qtd", "Lote", "Pilha", "Formato", "Operação", "Cópia", "Erro")
+        self.tree = ttk.Treeview(tree_frame, columns=colunas, displaycolumns=self.ordem_visual,
                                  show="headings", height=11)
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
@@ -9923,6 +10152,8 @@ class HistoricoTab(ttk.Frame):
                                    font=("Segoe UI", 9, "bold"))
         self.lbl_capa.configure(wraplength=1120, justify=tk.LEFT)
         self.lbl_capa.pack(anchor="w", padx=10, pady=2)
+        self.lbl_pdf_capa = ttk.Label(resumo_frame, justify=tk.LEFT, wraplength=1120)
+        self.lbl_pdf_capa.pack(anchor="w", padx=10, pady=(0, 4))
         self.lbl_miolo = ttk.Label(resumo_frame, text="MIOLO | PDFs montados: — | Envios LPR: — | Falhas: —",
                                     font=("Segoe UI", 9, "bold"))
         self.lbl_miolo.configure(wraplength=1120, justify=tk.LEFT)
@@ -9933,9 +10164,7 @@ class HistoricoTab(ttk.Frame):
         self.lbl_nota.pack(anchor="w", padx=10, pady=(0, 4))
 
     def _usuario_padrao(self):
-        if self.app.conta.admin:
-            return 'Todos'
-        return next(rotulo for rotulo, login in self._opcoes_usuarios.items() if login == self.app.conta.login)
+        return 'Todos'
 
     def atualizar_usuarios(self, usuarios=None):
         if usuarios is not None:
@@ -9969,17 +10198,32 @@ class HistoricoTab(ttk.Frame):
         for campo, widget in (("lote", self.lote_entry), ("pilha", self.pilha_entry),
                               ("arquivo", self.arquivo_entry)):
             valor = widget.get().strip()
+            if campo == "lote" and valor.isascii() and valor.isdecimal():
+                filtros.append("(gprint_numero_lote(lote, ?) OR gprint_numero_lote(pilha, ?))")
+                params.extend((valor, valor))
+                continue
+            if campo == "pilha":
+                pilha = self._pilha_simples(valor)
+                if pilha:
+                    filtros.append("coalesce(nullif(gprint_pilha_capa(pilha), ''), gprint_pilha_capa(arquivo)) = ?")
+                    params.append(pilha)
+                    continue
             if valor:
                 # Pesquisa literal: % e _ digitados nao sao wildcards SQL.
                 valor = valor.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
                 filtros.append(f"{campo} LIKE ? ESCAPE '\\'")
                 params.append(f"%{valor}%")
         tipo = self.tipo_combo.get()
+        etapa = self.operacao_combo.get()
+        if etapa in ("PDFs finais de capa", "Capas individuais"):
+            tipo = "Capa"
         if tipo in ("Capa", "Miolo"):
             filtros.append(gprint_tipo_historico_sql() + " = ?")
             params.append(tipo)
-        etapa = self.operacao_combo.get()
-        etapas = {"Montagem": ("Montagem OK", "Montagem Erro"), "Mesclagem": ("Mesclagem OK",),
+        if etapa == "Capas individuais":
+            filtros.append("lower(trim(modo)) = 'capa_marcacao'")
+        etapas = {"Capas individuais": ("Montagem OK", "Montagem Erro"),
+                  "Montagem": ("Montagem OK", "Montagem Erro"), "Mesclagem": ("Mesclagem OK", "Mesclagem Erro"),
                   "Envio LPR": ("Enviado",), "Falha LPR": GPRINT_FALHAS_ENVIO,
                   "Salvo sem envio": ("Salvo", "Não enviado (manual)", "Falha ao salvar")}
         if etapa in etapas:
@@ -10004,6 +10248,11 @@ class HistoricoTab(ttk.Frame):
             params.append(modo)
         return (' WHERE ' + ' AND '.join(filtros)) if filtros else '', params
 
+    @staticmethod
+    def _pilha_simples(texto):
+        grupo = re.fullmatch(r'(?:pilha[ _-]+)?([a-z][0-9]*)', texto, re.IGNORECASE)
+        return grupo[1].upper() if grupo else ''
+
     def buscar(self):
         if self._busca_em_andamento:
             return
@@ -10014,15 +10263,21 @@ class HistoricoTab(ttk.Frame):
             messagebox.showerror("Filtros inválidos", str(exc), parent=self)
             return
         self._busca_em_andamento = True
+        operacao = self.operacao_combo.get()
+        agrupar = operacao == "PDFs finais de capa" or (
+            operacao == "Todas" and self.tipo_combo.get() == "Capa"
+            and bool(self.lote_entry.get().strip()) and not self.arquivo_entry.get().strip()
+            and self.status_combo.get() == "Todos" and self.modo_combo.get() == "Todos")
         self.btn_buscar.configure(state='disabled')
         self.btn_limpar.configure(state='disabled')
         self.lbl_estado.configure(text="Consultando o histórico…")
         # Queries SQLite e checagem de rede fora da thread de Tkinter.
         threading.Thread(target=self._consultar_em_background,
-                         args=(where, tuple(params), limite), daemon=True).start()
+                         args=(where, tuple(params), limite, agrupar, operacao == "Capas individuais"),
+                         daemon=True).start()
         self.after(100, self._verificar_resultado)
 
-    def _consultar_em_background(self, where, params, limite):
+    def _consultar_em_background(self, where, params, limite, agrupar=False, individuais=False):
         conn = None
         try:
             caminho = self.app.log_db_path
@@ -10039,12 +10294,31 @@ class HistoricoTab(ttk.Frame):
             if not os.path.isfile(caminho):
                 raise FileNotFoundError('O banco de histórico não foi encontrado.')
             conn = sqlite3.connect(caminho, timeout=15)
+            conn.create_function('gprint_pilha_capa', 1, gprint_pilha_capa)
+            conn.create_function('gprint_numero_lote', 2, gprint_numero_lote)
+            conn.execute('BEGIN')
             cursor = conn.cursor()
             campos = ("data_hora, lote, pilha, arquivo, maquina, ip, formato, modo, "
                       "quantidade, status, erro, usuario, copia")
-            cursor.execute("SELECT " + campos + " FROM logs" + where +
-                           " ORDER BY data_hora DESC, id DESC LIMIT ?", params + (limite,))
-            rows = cursor.fetchall()
+            final = None
+            if agrupar:
+                restricao = ' AND ' if where else ' WHERE '
+                cursor.execute("SELECT " + campos + " FROM logs" + where + restricao +
+                               "((modo='mesclagem' AND status='Mesclagem OK') OR modo='envio') "
+                               "ORDER BY data_hora DESC, id DESC", params)
+                grupos_pdf = gprint_pdfs_finais_capa(cursor)
+                final = {
+                    'grupos': len(grupos_pdf),
+                    'mesclados': sum(g['mesclagem'] is not None for g in grupos_pdf),
+                    'mescladas': sum(g['mesclagem'][8] or 0 for g in grupos_pdf if g['mesclagem']),
+                    'aceitos': sum(g['aceito'] is not None for g in grupos_pdf),
+                    'capas_aceitas': sum(g['aceito'][8] or 0 for g in grupos_pdf if g['aceito']),
+                }
+                rows = [g['aceito'] or g['ultimo'] for g in grupos_pdf[:limite]]
+            else:
+                cursor.execute("SELECT " + campos + " FROM logs" + where +
+                               " ORDER BY data_hora DESC, id DESC LIMIT ?", params + (limite,))
+                rows = cursor.fetchall()
             tipo_sql = gprint_tipo_historico_sql()
             cursor.execute("SELECT " + tipo_sql + " AS material, status, modo, "
                            "COUNT(*) AS eventos, COALESCE(SUM(CASE WHEN quantidade > 0 "
@@ -10057,7 +10331,7 @@ class HistoricoTab(ttk.Frame):
                 cursor.execute("SELECT DISTINCT usuario FROM logs WHERE usuario IS NOT NULL "
                                "AND usuario != '' ORDER BY usuario")
                 usuarios = [r[0] for r in cursor.fetchall()]
-            self._resultado_busca.put((True, rows, resumo, usuarios, origem))
+            self._resultado_busca.put((True, rows, resumo, usuarios, origem, final, individuais))
         except Exception as exc:
             self._resultado_busca.put((False, exc))
         finally:
@@ -10085,7 +10359,7 @@ class HistoricoTab(ttk.Frame):
             else:
                 messagebox.showerror("GPrint - Histórico", f"Falha ao consultar histórico: {erro}", parent=self)
             return
-        _, rows, resumo, usuarios, origem = resultado
+        _, rows, resumo, usuarios, origem, final, individuais = resultado
         if origem == 'local':
             messagebox.showwarning("GPrint - Histórico local",
                                    "O histórico central da produção não está acessível.\n"
@@ -10098,6 +10372,13 @@ class HistoricoTab(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         self.dados = []
         self.dados_brutos = {}
+        ordem = (("Arquivo", "Situação", "Qtd", "Pilha", "Formato", "Lote", "Usuário",
+                  "Data/Hora", "Máquina", "Tipo", "Operação", "Erro", "Cópia")
+                 if individuais else self.ordem_visual)
+        if tuple(self.tree.cget("displaycolumns")) != ordem:
+            self.tree.configure(displaycolumns=ordem)
+            self.tree.column("Arquivo", width=415 if individuais else 218)
+            self.tree.xview_moveto(0)
         for row in rows:
             material = gprint_material_historico(row[2], row[3], row[7])
             visivel = (
@@ -10111,13 +10392,24 @@ class HistoricoTab(ttk.Frame):
             self.dados.append(visivel)
             iid = self.tree.insert('', tk.END, values=visivel)
             self.dados_brutos[iid] = row
-        self.lbl_total_registros.configure(text=f"Exibindo {len(rows)} de {resumo['registros']} registros filtrados")
+        if final is None:
+            unidade = "registros de capas individuais" if individuais else "eventos"
+            self.lbl_total_registros.configure(text=f"Exibindo {len(rows)} de {resumo['registros']} {unidade}")
+            self.lbl_pdf_capa.configure(text=(
+                f"{resumo['capa_pdfs_mesclados']} PDFs mesclados ({resumo['capa_mescladas']} capas)  ·  "
+                f"{resumo['capa_pdfs_enviados']} envios aceitos ({resumo['capa_capas_enviadas']} capas)"
+            ) if resumo['capa_pdfs_mesclados'] or resumo['capa_pdfs_enviados'] else "")
+        else:
+            self.lbl_total_registros.configure(text=f"Exibindo {len(rows)} de {final['grupos']} PDFs finais de capa")
+            self.lbl_pdf_capa.configure(text=(
+                f"{final['mesclados']} PDFs mesclados ({final['mescladas']} capas)  ·  "
+                f"{final['aceitos']} PDFs aceitos ({final['capas_aceitas']} capas)  ·  "
+                f"{final['grupos'] - final['aceitos']} PDFs sem aceite registrado"))
         self.lbl_capa.configure(text=(
-            f"CAPA | Preparadas: {resumo['capa_preparadas']} | "
-            f"Mescladas: {resumo['capa_mescladas']} em {resumo['capa_pdfs_mesclados']} PDFs | "
-            f"PDFs enviados: {resumo['capa_pdfs_enviados']} | "
-            f"Capas nesses envios: {resumo['capa_capas_enviadas']} | "
-            f"Falhas LPR: {resumo['capa_falhas_lpr']}"))
+            f"CAPA  ·  {resumo['capa_arquivos_ok']} montagens OK ({resumo['capa_preparadas']} capas)  ·  "
+            f"{resumo['capa_arquivos_erro']} erros de montagem  ·  "
+            f"{resumo['capa_erros_mesclagem']} erros de mesclagem  ·  "
+            f"{resumo['capa_falhas_lpr']} tentativas com falha LPR"))
         self.lbl_miolo.configure(text=(
             f"MIOLO | PDFs montados: {resumo['miolo_pdfs_montados']} | "
             f"Envios LPR: {resumo['miolo_envios_lpr']} | "
@@ -10145,6 +10437,7 @@ class HistoricoTab(ttk.Frame):
         self.lbl_total_registros.configure(text='Nenhuma consulta realizada')
         self.lbl_capa.configure(text='CAPA | Preparadas: — | Mescladas: — | PDFs enviados: — | Capas nos PDFs enviados: —')
         self.lbl_miolo.configure(text='MIOLO | PDFs montados: — | Envios LPR: — | Falhas: —')
+        self.lbl_pdf_capa.configure(text="")
         self.lbl_estado.configure(text="")
 
     def ordenar_por(self, coluna):
