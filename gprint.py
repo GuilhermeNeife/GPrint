@@ -1910,6 +1910,7 @@ GPRINT_PERFIS = {
 }
 GPRINT_VERSAO_EXE = re.compile(r'GPrint_(\d{8})_(\d{6})_(\d{3})\.exe', re.IGNORECASE)
 GPRINT_INTERVALO_SESSAO = 3600
+GPRINT_VERSAO = '16'
 
 
 @dataclass(frozen=True)
@@ -6053,7 +6054,7 @@ class Application:
 
     # ==================== INTERFACE GRÁFICA ====================
     def setup_ui(self):
-        self.root.title("GPrint V16")
+        self.root.title(f"GPrint V{GPRINT_VERSAO}")
         self.root.geometry("900x700")
         self.root.minsize(800, 600)
         self.root.state('zoomed')
@@ -6776,7 +6777,7 @@ class Application:
         tk.Label(main, text="Montagem e fluxo de produção gráfica",
                  font=("Segoe UI", 10), bg="#101a2d", fg="#8ebcff").pack()
 
-        versao_badge = tk.Label(main, text="VERSÃO 16.0", font=("Segoe UI", 9, "bold"),
+        versao_badge = tk.Label(main, text=f"VERSÃO {GPRINT_VERSAO}", font=("Segoe UI", 9, "bold"),
                                 bg="#1d4ed8", fg="#ffffff", padx=13, pady=6)
         versao_badge.pack(pady=(14, 18))
 
@@ -9736,23 +9737,18 @@ def gprint_identificar_cliente(*referencias):
     return ''
 
 
-@dataclass(frozen=True)
+@dataclass
 class GPrintProducaoSemanal:
-    envios_capa: int
-    capas: int
-    envios_miolo: int
-    maquina: str
-    cliente: str
+    capas_mescladas: int = 0
+    envios_miolo: int = 0
     miolo_pb: int = 0
     miolo_colorido: int = 0
-    miolo_sem_tipo: int = 0
-    capas_preparadas: int = 0
-    pdfs_capas_mesclados: int = 0
-    pdfs_miolo_montados: int = 0
+    maquina: str = '—'
+    cliente: str = '—'
 
     @property
-    def envios(self):
-        return self.envios_capa + self.envios_miolo
+    def total(self):
+        return self.capas_mescladas + self.envios_miolo
 
 
 def gprint_cor_miolo(formato, pilha='', arquivo=''):
@@ -9768,90 +9764,90 @@ def gprint_cor_miolo(formato, pilha='', arquivo=''):
 
 
 def gprint_comparar_producao(caminho, logins, inicio, fim, *, categoria='Todos',
-                            filtro_maquina='Todas', opcoes_maquinas=None, incluir_anteriores=False):
-    """Reúne os dados da semana por operador, material e etapa de produção."""
+                            filtro_maquina='Todas', opcoes_maquinas=None, incluir_anteriores=False,
+                            destaques=None):
+    """Conta unidades nos PDFs finais de capa e envios aceitos de miolo."""
     gprint_checar_banco_central(caminho)
-    totais = {login: [0] * 9 for login in logins}
-    indice_miolo = {'PB': 3, 'Colorido': 4, 'Sem classificação': 5}
-    maquinas = {login: {} for login in logins}
-    clientes = {login: {} for login in logins}
+    totais = {login: GPrintProducaoSemanal() for login in logins}
     tipo = gprint_tipo_historico_sql()
+    maquinas, clientes = {}, {}
     with closing(sqlite3.connect(GPrintBancosAdministrativos._uri_banco(Path(caminho)),
                                  uri=True, timeout=10)) as conexao:
         colunas = {c[1] for c in conexao.execute('PRAGMA table_info(logs)')}
         cliente_sql = 'cliente' if 'cliente' in colunas else "''"
         aceite_sql = ' OR envio_ok = 1' if 'envio_ok' in colunas else ''
-        etapa = ("CASE WHEN lower(trim(status)) = 'enviado'" + aceite_sql +
-                 " THEN 'envio' WHEN status = 'Montagem OK' THEN 'montagem'"
-                 " WHEN status = 'Mesclagem OK' THEN 'mesclagem' END")
         grupos = conexao.execute(f"""
-            SELECT lower(trim(usuario)) AS login, maquina, {tipo} AS material, lower(trim(modo)),
-                   {cliente_sql} AS cliente_registrado, lote, pilha, arquivo, formato, {etapa}, COUNT(*),
-                   COALESCE(SUM(CASE WHEN quantidade > 0 THEN quantidade ELSE 0 END), 0)
-            FROM logs WHERE data_hora >= ? AND data_hora < ?
-                AND (lower(trim(status)) = 'enviado'{aceite_sql} OR status IN ('Montagem OK', 'Mesclagem OK'))
-            GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+            WITH producao AS (
+                SELECT lower(trim(usuario)) AS login, maquina, {tipo} AS material,
+                       lote, pilha, arquivo, formato, quantidade, {cliente_sql} AS cliente,
+                       (lower(trim(modo)) = 'mesclagem' AND status = 'Mesclagem OK') AS mescla,
+                       (lower(trim(status)) = 'enviado'{aceite_sql}) AS aceito
+                FROM logs
+                WHERE data_hora >= ? AND data_hora < ?
+            )
+            SELECT login, maquina, material, lote, pilha, arquivo, formato, mescla,
+                   CASE WHEN mescla THEN '' ELSE cliente END, COUNT(*),
+                   MAX(CASE WHEN quantidade > 0 THEN quantidade ELSE 0 END)
+            FROM producao
+            WHERE (material = 'Capa' AND mescla) OR (material IN ('Capa', 'Miolo') AND aceito)
+            GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
         """, (inicio.isoformat(), fim.isoformat()))
-        for login, maquina, material, modo, registrado, lote, pilha, arquivo, formato, etapa, eventos, unidades in grupos:
-            if material not in ('Capa', 'Miolo'):
+        for login, maquina, material, lote, pilha, arquivo, formato, mescla, registrado, eventos, unidades in grupos:
+            rotulo = gprint_nome_equipamento(maquina).strip()
+            if opcoes_maquinas is not None and rotulo:
+                opcoes_maquinas.add(rotulo)
+            if filtro_maquina != 'Todas' and filtro_maquina.casefold() != rotulo.casefold():
                 continue
-            rotulo_maquina = gprint_nome_equipamento(maquina).strip()
-            if opcoes_maquinas is not None and rotulo_maquina:
-                opcoes_maquinas.add(rotulo_maquina)
-            if filtro_maquina != 'Todas' and filtro_maquina.casefold() != rotulo_maquina.casefold():
+            if categoria not in ('Todos', material):
                 continue
-            cor = gprint_cor_miolo(formato, pilha, arquivo) if material == 'Miolo' else ''
-            if categoria not in ('Todos', material, cor):
-                continue
-            login = login or ''
+            login = login or '(sem usuário no registro)'
             if login not in totais:
                 if not incluir_anteriores:
                     continue
-                login = login or '(sem usuário no registro)'
-                totais.setdefault(login, [0] * 9)
-                maquinas.setdefault(login, {})
-                clientes.setdefault(login, {})
-            valores = totais[login]
-            if etapa == 'montagem':
-                if material == 'Capa':
-                    valores[6] += unidades
-                else:
-                    valores[8] += eventos
+                totais[login] = GPrintProducaoSemanal()
+            producao = totais[login]
+            if mescla and material == 'Capa':
+                producao.capas_mescladas += unidades
                 continue
-            if etapa == 'mesclagem':
-                if material == 'Capa':
-                    valores[7] += eventos
-                continue
-            if etapa != 'envio':
-                continue
-            if material == 'Capa':
-                valores[0] += eventos
-                if modo in ('envio', 'refazer_capa'):
-                    valores[1] += unidades
-            else:
-                valores[2] += eventos
-                valores[indice_miolo[cor]] += eventos
+            if material == 'Miolo':
+                producao.envios_miolo += eventos
+                cor = gprint_cor_miolo(formato, pilha, arquivo)
+                if cor == 'PB':
+                    producao.miolo_pb += eventos
+                elif cor == 'Colorido':
+                    producao.miolo_colorido += eventos
             cliente = (gprint_identificar_cliente(registrado) or str(registrado or '').strip()
                        or gprint_identificar_cliente(arquivo, lote, pilha))
-            for nome, contagem in ((rotulo_maquina, maquinas[login]),
-                                   (cliente, clientes[login])):
+            for nome, por_usuario in ((rotulo, maquinas), (cliente, clientes)):
                 if nome:
-                    rotulo, acumulado = contagem.get(nome.casefold(), (nome, 0))
-                    contagem[nome.casefold()] = (rotulo, acumulado + eventos)
+                    contagem = por_usuario.setdefault(login, {})
+                    chave = nome.casefold()
+                    primeiro, total = contagem.get(chave, (nome, 0))
+                    contagem[chave] = (primeiro, total + eventos)
 
-    def mais_usado(contagem):
+    def mais_frequente(contagem):
         return min(contagem.values(), key=lambda item: (-item[1], item[0].casefold()), default=('—', 0))[0]
 
-    return {login: GPrintProducaoSemanal(*valores[:3], mais_usado(maquinas[login]), mais_usado(clientes[login]), *valores[3:])
-            for login, valores in totais.items()}
+    for atributo, contagens in (('maquina', maquinas), ('cliente', clientes)):
+        geral = {}
+        for login, producao in totais.items():
+            contagem = contagens.get(login, {})
+            setattr(producao, atributo, mais_frequente(contagem))
+            if destaques is not None:
+                for chave, (nome, quantidade) in contagem.items():
+                    nome_geral, anterior = geral.get(chave, (nome, 0))
+                    geral[chave] = (nome_geral, anterior + quantidade)
+        if destaques is not None:
+            destaques[atributo] = mais_frequente(geral)
+    return totais
 
 
-def gprint_ranking_producao(dados):
-    ordenados = sorted(dados, key=lambda login: (-dados[login].envios, login))
+def gprint_ranking_producao(dados, metrica='capas_mescladas'):
+    ordenados = sorted(dados, key=lambda login: (-getattr(dados[login], metrica), login))
     ranking = []
     posicao, anterior = 0, None
     for indice, login in enumerate(ordenados, 1):
-        total = dados[login].envios
+        total = getattr(dados[login], metrica)
         if total != anterior:
             posicao, anterior = indice, total
         ranking.append((login, posicao if total else None))
@@ -9864,6 +9860,8 @@ class GPrintPerfilTab(ttk.Frame):
         self.app = app
         self._resposta = queue.SimpleQueue()
         self._consultando = False
+        self._ranking_carregado = None
+        self._maquinas_registradas = set()
 
         abas = ttk.Notebook(self)
         abas.pack(fill='both', expand=True)
@@ -9900,60 +9898,62 @@ class GPrintPerfilTab(ttk.Frame):
         ttk.Label(controle, textvariable=self.periodo, font=('Segoe UI', 12, 'bold')).pack(side='left')
         self.carregar_btn = ttk.Button(controle, text='Carregar', command=self.consultar, bootstyle='primary')
         self.carregar_btn.pack(side='right')
-        self.maquina_filtro = ttk.Combobox(controle, state='readonly', width=14, values=('Todas',))
+        self.maquina_filtro = ttk.Combobox(controle, state='readonly', width=16, values=('Todas',),
+                                           postcommand=self._atualizar_maquinas)
         self.maquina_filtro.set('Todas')
         self.maquina_filtro.pack(side='right', padx=(4, 10))
         ttk.Label(controle, text='Máquina').pack(side='right')
         self.categoria_filtro = ttk.Combobox(controle, state='readonly', width=18,
-            values=('Todos', 'Capa', 'Miolo', 'PB', 'Colorido', 'Sem classificação'))
+            values=('Todos', 'Capa', 'Miolo'))
         self.categoria_filtro.set('Todos')
         self.categoria_filtro.pack(side='right', padx=(4, 10))
         ttk.Label(controle, text='Produção').pack(side='right')
+        self.maquina_filtro.bind('<<ComboboxSelected>>', self.consultar)
+        self.categoria_filtro.bind('<<ComboboxSelected>>', self.consultar)
         self._mostrar_periodo(*gprint_semana_perfil(date.today()))
 
         cartoes = ttk.Frame(visao)
         cartoes.grid(row=2, column=0, sticky='ew', pady=(0, 10))
         self.indicadores = []
         for indice, (titulo, estilo) in enumerate((
-            ('Meus envios de capa', 'primary'), ('Minhas capas (unid.)', 'secondary'),
-            ('Meus envios de miolo', 'info'), ('Máquina mais usada', 'primary'),
-            ('Cliente com mais envios', 'success'),
+            ('Capas', 'primary'), ('Miolos', 'info'),
+            ('Máquina mais usada', 'primary'), ('Cliente mais enviado', 'info'),
         )):
             cartoes.columnconfigure(indice, weight=1, uniform='indicadores')
-            cartao = ttk.LabelFrame(cartoes, text=titulo, padding=(10, 6), bootstyle=estilo)
-            cartao.grid(row=0, column=indice, sticky='nsew', padx=(0, 7) if indice < 4 else 0)
+            cartao = ttk.LabelFrame(cartoes, text=titulo, padding=(12, 8), bootstyle=estilo)
+            cartao.grid(row=0, column=indice, sticky='nsew', padx=(0, 8) if indice < 3 else 0)
             valor = tk.StringVar(value='—')
-            ttk.Label(cartao, textvariable=valor, font=('Segoe UI', 22 if indice < 3 else 12, 'bold'),
-                      wraplength=125 if indice >= 3 else 0,
-                      bootstyle=estilo).pack(anchor='w')
+            rotulo = ttk.Label(cartao, textvariable=valor, font=('Segoe UI', 21 if indice < 2 else 15, 'bold'))
+            rotulo.pack(fill='x')
+            if indice >= 2:
+                rotulo.bind('<Configure>', lambda e: e.widget.configure(wraplength=e.width))
             self.indicadores.append(valor)
 
-        painel = ttk.LabelFrame(visao, text='Ranking da semana', padding=6)
+        painel = ttk.LabelFrame(visao, text='Ranking da semana', padding=8)
         painel.grid(row=3, column=0, sticky='nsew')
         painel.columnconfigure(0, weight=1)
         painel.rowconfigure(0, weight=1)
         colunas = (
-            ('posicao', 'Pos.', 42), ('usuario', 'Usuário', 130), ('total', 'Total', 64),
-            ('capa', 'Envios capa', 84), ('unidades', 'Capas enviadas', 105), ('miolo', 'Envios miolo', 90),
-            ('preparadas', 'Capas preparadas', 115), ('mesclados', 'PDFs de capa mesclados', 150),
-            ('montados', 'PDFs de miolo montados', 153),
-            ('pb', 'Miolo PB', 72), ('colorido', 'Colorido', 72), ('sem_tipo', 'Sem classificação', 108),
-            ('maquina', 'Máquina mais usada', 126), ('cliente', 'Cliente mais enviado', 132),
+            ('posicao', 'Posição', 54), ('usuario', 'Operador', 142),
+            ('total', 'Total', 68), ('capas_mescladas', 'Capas', 66), ('envios_miolo', 'Miolos', 66),
+            ('maquina', 'Máquina mais usada', 136), ('cliente', 'Cliente mais enviado', 135),
         )
         self.tabela = ttk.Treeview(painel, columns=[c[0] for c in colunas], show='headings', height=8)
         for coluna, titulo, largura in colunas:
-            self.tabela.heading(coluna, text=titulo)
-            ancora = 'w' if coluna in ('usuario', 'maquina', 'cliente') else 'e'
-            self.tabela.column(coluna, width=largura, minwidth=largura, anchor=ancora)
+            alinhamento = 'w' if coluna in ('usuario', 'maquina', 'cliente') else 'center'
+            self.tabela.heading(coluna, text=titulo, anchor=alinhamento)
+            self.tabela.column(coluna, width=largura, minwidth=largura, stretch=coluna == 'usuario',
+                               anchor=alinhamento)
+        self.tabela.tag_configure('proprio', font=('Segoe UI', 9, 'bold'))
         self.tabela.grid(row=0, column=0, sticky='nsew')
         barra = ttk.Scrollbar(painel, command=self.tabela.yview)
         barra.grid(row=0, column=1, sticky='ns')
-        horizontal = ttk.Scrollbar(painel, orient='horizontal', command=self.tabela.xview)
-        horizontal.grid(row=1, column=0, sticky='ew')
-        self.tabela.configure(yscrollcommand=barra.set, xscrollcommand=horizontal.set)
+        self.tabela.configure(yscrollcommand=barra.set)
 
-        self.estado = tk.StringVar(value='Clique em Carregar para consultar os envios desta semana.')
-        ttk.Label(visao, textvariable=self.estado).grid(row=4, column=0, sticky='w', pady=(6, 0))
+        self.estado = tk.StringVar(value='Clique em Carregar para consultar a semana.')
+        aviso = ttk.Label(visao, textvariable=self.estado, justify='left')
+        aviso.grid(row=4, column=0, sticky='ew', pady=(8, 0))
+        aviso.bind('<Configure>', lambda evento: aviso.configure(wraplength=evento.width))
 
     def atualizar_conta_propria(self):
         conta = self.app.conta
@@ -9971,11 +9971,14 @@ class GPrintPerfilTab(ttk.Frame):
     def _mostrar_periodo(self, inicio, fim):
         self.periodo.set(f'Semana atual  ·  {inicio:%d/%m} a {fim - timedelta(days=1):%d/%m}')
 
-    def consultar(self):
+    def consultar(self, _event=None):
         if self._consultando or not self.app.permitir_trabalho():
             return
         self._consultando = True
+        self._ranking_carregado = None
         self.carregar_btn.configure(state='disabled')
+        self.maquina_filtro.configure(state='disabled')
+        self.categoria_filtro.configure(state='disabled')
         self.estado.set('Carregando os números da semana…')
         self.tabela.delete(*self.tabela.get_children())
         for indicador in self.indicadores:
@@ -9991,15 +9994,15 @@ class GPrintPerfilTab(ttk.Frame):
             try:
                 perfis = {perfil.login: perfil for perfil in self.app.acessos.listar_perfis(conta)}
                 perfis[conta.login] = conta
-                opcoes = set()
+                opcoes, destaques = set(), {}
                 dados = gprint_comparar_producao(caminho, perfis, inicio, fim,
                     categoria=categoria, filtro_maquina=maquina, opcoes_maquinas=opcoes,
-                    incluir_anteriores=True)
+                    incluir_anteriores=True, destaques=destaques)
             except (GPrintBancoIndisponivel, OSError, sqlite3.Error, ValueError):
                 logging.exception('Não foi possível consultar a produção da semana.')
                 self._resposta.put(None)
                 return
-            self._resposta.put((perfis, dados, opcoes, categoria, maquina))
+            self._resposta.put((perfis, dados, opcoes, categoria, maquina, destaques))
 
         threading.Thread(target=consultar_em_background, daemon=True).start()
         self.after(100, self._mostrar_resultado)
@@ -10012,35 +10015,80 @@ class GPrintPerfilTab(ttk.Frame):
             return
         self._consultando = False
         self.carregar_btn.configure(state='normal')
+        self.maquina_filtro.configure(state='readonly')
+        self.categoria_filtro.configure(state='readonly')
         if resultado is None:
             self.estado.set('Consulta indisponível. Verifique a rede e clique em Carregar novamente.')
             return
-        perfis, dados, opcoes, categoria, maquina = resultado
-        nomes_maquinas = {nome.casefold(): nome for nome in sorted(opcoes)}
-        maquinas = ('Todas', *(nomes_maquinas[chave] for chave in sorted(nomes_maquinas)))
-        self.maquina_filtro.configure(values=maquinas)
+        perfis, dados, opcoes, categoria, maquina, destaques = resultado
+        self._maquinas_registradas = opcoes
+        self._atualizar_maquinas()
+        self._ranking_carregado = (perfis, dados, categoria)
+        for indicador, valor in zip(self.indicadores, (
+            f'{sum(d.capas_mescladas for d in dados.values()):,}'.replace(',', '.'),
+            f'{sum(d.envios_miolo for d in dados.values()):,}'.replace(',', '.'),
+            destaques['maquina'], destaques['cliente'],
+        )):
+            indicador.set(valor)
+
+        metricas = {'Todos': 'total', 'Capa': 'capas_mescladas', 'Miolo': 'envios_miolo'}
+        self._mostrar_ranking(metricas[categoria])
+
+        pb = sum(d.miolo_pb for d in dados.values())
+        cor = sum(d.miolo_colorido for d in dados.values())
+        sem_tipo = sum(d.envios_miolo for d in dados.values()) - pb - cor
+        separacao = f'  ·  Miolo: {pb} PB / {cor} coloridos' if categoria != 'Capa' else ''
+        if sem_tipo:
+            separacao += f' / {sem_tipo} sem classificação'
+        historico = [d for login, d in dados.items() if login not in perfis]
+        capas_antigas = sum(d.capas_mescladas for d in historico)
+        miolos_antigos = sum(d.envios_miolo for d in historico)
+        sem_perfil = (f'  ·  Histórico sem perfil: {capas_antigas} capas / {miolos_antigos} miolos'
+                      if capas_antigas or miolos_antigos else '')
+        self.estado.set(f'{categoria} / {maquina}{separacao}{sem_perfil}  ·  Atualizado às {datetime.now():%H:%M}')
+
+    def _atualizar_maquinas(self):
+        nomes = {gprint_nome_equipamento(gprint_nome_maquina(item)).strip()
+                 for item in self.app.equipamentos_cache}
+        disponiveis = {nome.casefold(): nome for nome in sorted(nomes | self._maquinas_registradas) if nome}
+        self.maquina_filtro.configure(values=('Todas', *(disponiveis[chave] for chave in sorted(disponiveis))))
         selecionada = self.maquina_filtro.get()
-        self.maquina_filtro.set(nomes_maquinas.get(selecionada.casefold(), 'Todas'))
+        self.maquina_filtro.set(disponiveis.get(selecionada.casefold(), 'Todas'))
+
+    def _mostrar_ranking(self, metrica):
+        if self._ranking_carregado is None:
+            return
+        perfis, dados, categoria = self._ranking_carregado
+        colunas = self.tabela.cget('columns')
+        self.tabela.configure(displaycolumns=tuple(c for c in colunas if c != 'total' or categoria == 'Todos'))
+        self.tabela.delete(*self.tabela.get_children())
+        for chave, texto, material in (
+            ('total', 'Total', 'Todos'),
+            ('capas_mescladas', 'Capas', 'Capa'),
+            ('envios_miolo', 'Miolos', 'Miolo'),
+        ):
+            ativa = categoria in ('Todos', material)
+            self.tabela.heading(chave, text=texto + (' ↓' if chave == metrica else ''),
+                                command=(lambda chave=chave: self._mostrar_ranking(chave)) if ativa else '')
+
         meu_login = self.app.conta.login
-        meu = dados[meu_login]
-        for indicador, valor in zip(self.indicadores, (meu.envios_capa, meu.capas, meu.envios_miolo,
-                                                      meu.maquina, meu.cliente)):
-            indicador.set(f'{valor:,}'.replace(',', '.') if isinstance(valor, int) else valor)
-        ranking = gprint_ranking_producao({login: dados[login] for login in perfis})
-        anteriores = gprint_ranking_producao({login: producao for login, producao in dados.items()
-                                              if login not in perfis})
-        for login, posicao in (*ranking, *((login, None) for login, _ in anteriores)):
+        ranking = gprint_ranking_producao({login: dados[login] for login in perfis}, metrica)
+        anteriores = gprint_ranking_producao({login: d for login, d in dados.items() if login not in perfis}, metrica)
+        producao_atual = [(login, posicao) for login, posicao in ranking if dados[login].total]
+        sem_producao = [(login, None) for login, _ in ranking if not dados[login].total]
+        for login, posicao in (*producao_atual, *((login, None) for login, _ in anteriores), *sem_producao):
             perfil = self.app.conta if login == meu_login else perfis.get(login)
             nome = (perfil.nome or login) if perfil else f'{login} (histórico)'
             if login == meu_login:
                 nome += ' (você)'
             producao = dados[login]
-            self.tabela.insert('', 'end', values=(f'{posicao}º' if posicao else '—', nome, producao.envios,
-                               producao.envios_capa, producao.capas, producao.envios_miolo,
-                               producao.capas_preparadas, producao.pdfs_capas_mesclados, producao.pdfs_miolo_montados,
-                               producao.miolo_pb, producao.miolo_colorido, producao.miolo_sem_tipo,
-                               producao.maquina, producao.cliente))
-        self.estado.set(f'Carregado às {datetime.now():%H:%M}  ·  {categoria} / {maquina}  ·  Envios aceitos registrados no banco central.')
+            self.tabela.insert('', 'end', tags=('proprio',) if login == meu_login else (), values=(
+                f'{posicao}º' if posicao else '—', nome,
+                f'{producao.total:,}'.replace(',', '.'),
+                f'{producao.capas_mescladas:,}'.replace(',', '.'),
+                f'{producao.envios_miolo:,}'.replace(',', '.'),
+                producao.maquina, producao.cliente,
+            ))
 
 
 class HistoricoTab(ttk.Frame):
