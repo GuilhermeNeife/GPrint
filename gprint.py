@@ -45,6 +45,7 @@ import hmac
 import hashlib
 import unicodedata
 from dataclasses import dataclass, replace
+from functools import wraps
 from contextlib import closing, suppress
 from tkinter import simpledialog
 
@@ -663,7 +664,11 @@ DEFAULT_CONFIG = {
         # NOVO
     "sangria_padrao_miolo": 3,
     "montagens_simultaneas_miolo": 1,
+    "envios_lpr_simultaneos": 0,
 }
+GPRINT_CONFIG_ESTACAO = ('montagens_simultaneas_miolo', 'envios_lpr_simultaneos')
+
+
 def obter_montagens_simultaneas_miolo():
     try:
         valor = int(str(CONFIG.get("montagens_simultaneas_miolo", 1)))
@@ -736,6 +741,66 @@ def gprint_percentual_ram_pc():
         return float(psutil.virtual_memory().percent)
     except (OSError, ImportError, AttributeError, ValueError):
         return None
+
+
+def gprint_prioridade_trabalhador():
+    if os.name == 'nt':
+        try:
+            kernel = ctypes.windll.kernel32
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+            kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x00004000)
+        except (AttributeError, OSError):
+            logging.debug('Não foi possível ajustar a prioridade do processo de montagem.')
+
+
+_GPRINT_PDF_LOCAL = threading.RLock()
+_GPRINT_LPR_ATIVOS = set()
+_GPRINT_LPR_CONDICAO = threading.Condition()
+
+
+def gprint_pdf_local(funcao):
+    @wraps(funcao)
+    def executar(*args, **kwargs):
+        with _GPRINT_PDF_LOCAL:
+            return funcao(*args, **kwargs)
+    return executar
+
+
+def gprint_executar_lpr(ip, comando, **opcoes):
+    def disponivel():
+        limite = CONFIG['envios_lpr_simultaneos']
+        return ip not in _GPRINT_LPR_ATIVOS and (not limite or len(_GPRINT_LPR_ATIVOS) < limite)
+
+    with _GPRINT_LPR_CONDICAO:
+        _GPRINT_LPR_CONDICAO.wait_for(disponivel)
+        _GPRINT_LPR_ATIVOS.add(ip)
+    try:
+        return subprocess.run(comando, **opcoes)
+    finally:
+        with _GPRINT_LPR_CONDICAO:
+            _GPRINT_LPR_ATIVOS.remove(ip)
+            _GPRINT_LPR_CONDICAO.notify_all()
+
+
+def gprint_exibir_lote_log(fila, widget):
+    linhas = []
+    for _ in range(100):
+        try:
+            linhas.append(fila.get_nowait())
+        except queue.Empty:
+            break
+    if not linhas:
+        return
+    widget.configure(state='normal')
+    try:
+        widget.insert(tk.END, '\n'.join(linhas) + '\n')
+        ultimo = int(widget.index('end-1c').split('.')[0])
+        if ultimo > 4001:
+            widget.delete('1.0', f'{ultimo - 4000}.0')
+        widget.see(tk.END)
+    finally:
+        widget.configure(state='disabled')
 
 
 def gprint_cor_ram(percentual):
@@ -2730,7 +2795,7 @@ def gprint_mostrar_login(root, acessos, estilo):
         root.resizable(True, True)
         conta, horario, preferencias = dados
         CONFIG.update({chave: valor for chave, valor in DEFAULT_CONFIG.items()
-                       if chave != 'montagens_simultaneas_miolo'})
+                       if chave not in GPRINT_CONFIG_ESTACAO})
         CONFIG.update(preferencias)
         estilo.theme_use(CONFIG['tema'])
         Application(root, conta, acessos, horario, estilo, nomes_usuarios)
@@ -3127,7 +3192,7 @@ class GPrintPreferenciasTab(ttk.Frame):
         ):
             return
         valores = {chave: valor for chave, valor in DEFAULT_CONFIG.items()
-                   if chave != 'montagens_simultaneas_miolo'}
+                   if chave not in GPRINT_CONFIG_ESTACAO}
         try:
             self.app.acessos.salvar_preferencias(self.app.conta, valores)
         except (ValueError, OSError, sqlite3.Error) as erro:
@@ -3165,6 +3230,32 @@ class GPrintMontagensTab(ttk.Frame):
                              f'As montagens vão de 1 a {MAX_MONTAGENS_SIMULTANEAS_MIOLO}.',
                   wraplength=420).grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 12))
         ttk.Button(self, text='Salvar limites', command=self._salvar).grid(row=5, column=0, sticky='w')
+
+        envios = ttk.LabelFrame(self, text='Envios às impressoras nesta estação', padding=12)
+        envios.grid(row=6, column=0, columnspan=2, sticky='ew', pady=(16, 0))
+        self.envios_simultaneos = tk.StringVar(value=str(CONFIG['envios_lpr_simultaneos']))
+        ttk.Label(envios, text='Máximo de envios simultâneos').grid(row=0, column=0, sticky='w')
+        ttk.Entry(envios, width=8, textvariable=self.envios_simultaneos).grid(row=0, column=1, padx=8)
+        ttk.Button(envios, text='Salvar envios', command=self._salvar_envios).grid(row=0, column=2)
+        ttk.Label(envios, text='Use 0 para liberar o limite geral. Cada impressora recebe um envio por vez.',
+                  wraplength=420).grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
+
+    def _salvar_envios(self):
+        if not self.app.conta.admin or not self.app.permitir_trabalho():
+            return
+        try:
+            quantidade = int(self.envios_simultaneos.get())
+            if quantidade < 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror('GPrint - Envios', 'Informe um número inteiro a partir de 0.', parent=self)
+            return
+        try:
+            gprint_salvar_limite_envios(quantidade)
+        except (OSError, ValueError) as erro:
+            messagebox.showerror('GPrint - Envios', str(erro), parent=self)
+            return
+        messagebox.showinfo('GPrint - Envios', 'Limite de envios salvo para esta estação.', parent=self)
 
     def atualizar(self):
         try:
@@ -3220,8 +3311,8 @@ def gprint_enviar_pdf_lpr(log, caminho_arquivo, ip, formato, job_name, copia_num
         arquivo_temp = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4()}.pdf")
         shutil.copy2(caminho_arquivo, arquivo_temp)
         time.sleep(1)
-        resultado = subprocess.run(
-            ["lpr", "-S", ip, "-P", formato, "-J", job_name, arquivo_temp],
+        resultado = gprint_executar_lpr(
+            ip, ["lpr", "-S", ip, "-P", formato, "-J", job_name, arquivo_temp],
             capture_output=True, text=True, timeout=TIMEOUT_LPR_MIOLO_SEGUNDOS,
             errors="replace",
         )
@@ -3368,6 +3459,8 @@ class MioloTab(ttk.Frame):
         self.thread = None
         self.cancelamento = threading.Event()
         self.log_queue = queue.Queue()
+        self._progresso_miolo = None
+        self._progresso_exibido = None
         self.impressora_var = tk.StringVar()
         self.status_var = tk.StringVar(value="✅ Pronto para processar")
         
@@ -3616,17 +3709,12 @@ class MioloTab(ttk.Frame):
             self.impressora_var.set('')
 
     def atualizar_log_queue(self):
-        try:
-            while True:
-                msg = self.log_queue.get_nowait()
-                self.log_text.config(state='normal')
-                self.log_text.insert(tk.END, f"{msg}\n")
-                self.log_text.see(tk.END)
-                self.log_text.config(state='disabled')
-        except queue.Empty:
-            pass
-        finally:
-            self.after(100, self.atualizar_log_queue)
+        progresso = self._progresso_miolo
+        if progresso is not None and progresso != self._progresso_exibido:
+            self._atualizar_progresso_miolo(*progresso)
+            self._progresso_exibido = progresso
+        gprint_exibir_lote_log(self.log_queue, self.log_text)
+        self.after(100, self.atualizar_log_queue)
 
     def log(self, mensagem, tipo="INFO"):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -3657,18 +3745,10 @@ class MioloTab(ttk.Frame):
         if self.processando:
             return
 
-        try:
-            max_txt, montagens = self.app.acessos.ler_limites_miolo(self.app.conta)
-            self._validar_total_txt_miolo(len(self.arquivos_txt), max_txt)
-        except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Miolo', str(erro), parent=self)
-            return
-
         # Captura os valores de Tkinter antes de iniciar o trabalho em segundo plano.
         self.equipamento_execucao = equipamento.copy()
         opcoes = {
             'sangria': obter_sangria_padrao_miolo(),
-            'paralelo': montagens,
             'comprimir': self.comprimir_pdf_var.get(),
             'automatico': self.impressao_auto_var.get(),
             'uma_copia': self.enviar_uma_copia_var.get(),
@@ -3676,11 +3756,13 @@ class MioloTab(ttk.Frame):
             'ip': self.equipamento_execucao['ip'],
         }
         self.cancelamento.clear()
+        self._progresso_miolo = None
+        self._progresso_exibido = None
         self.processando = True
         self.btn_processar.config(state='disabled', text='⏳ Processando...')
         self.btn_select.config(state='disabled')
         self.btn_cancelar.config(state='normal')
-        self.status_var.set(f"Processando miolo | até {opcoes['paralelo']} montagem(ns) simultânea(s)")
+        self.status_var.set("Consultando limites de montagem…")
         self.progress['value'] = 0
         self.progress['maximum'] = len(self.processos)
         self.progress_label.config(text=f"0/{len(self.processos)}")
@@ -3762,6 +3844,19 @@ class MioloTab(ttk.Frame):
 
     def _executar(self, opcoes):
         try:
+            max_txt, montagens = self.app.acessos.ler_limites_miolo(self.app.conta)
+            self._validar_total_txt_miolo(len(self.arquivos_txt), max_txt)
+        except (ValueError, OSError, sqlite3.Error) as erro:
+            self.after(0, self._finalizar_miolo, None, [], str(erro))
+            return
+        opcoes['paralelo'] = min(montagens, len(self.processos))
+
+        def mostrar_limite():
+            if not self.cancelamento.is_set():
+                self.status_var.set(f"Processando miolo | até {opcoes['paralelo']} montagem(ns) simultânea(s)")
+
+        self.after(0, mostrar_limite)
+        try:
             dados, pendentes = self._executar_lote_miolo(opcoes)
         except Exception as erro:
             logging.exception("Falha na execução de miolo")
@@ -3832,9 +3927,10 @@ class MioloTab(ttk.Frame):
         futuros = {}
         proximo = 0
         try:
-            if paralelo > 1 and not self.cancelamento.is_set():
+            if not self.cancelamento.is_set():
                 executor = ProcessPoolExecutor(
-                    max_workers=paralelo, mp_context=multiprocessing.get_context("spawn"))
+                    max_workers=paralelo, mp_context=multiprocessing.get_context("spawn"),
+                    initializer=gprint_prioridade_trabalhador)
             for i, p in enumerate(self.processos):
                 if self.cancelamento.is_set():
                     break
@@ -3849,7 +3945,7 @@ class MioloTab(ttk.Frame):
                     txt_processados.add(origem_txt or 'TXT não informado')
                     filas_processadas.add(p['FORMATO'])
                     modos_processados[p['MODO']] = modos_processados.get(p['MODO'], 0) + 1
-                    self.after(0, self._atualizar_progresso_miolo, i, len(self.processos))
+                    self._progresso_miolo = (i, len(self.processos))
                 
                     self.log(f"\n--- TXT {numero_txt}: {os.path.basename(origem_txt)} | L{p['LINHA']}: {p['ARQUIVO']} ---", "INFO")
                     self.log(f"📄 Formato: {p['FORMATO']}", "INFO")
@@ -3857,28 +3953,25 @@ class MioloTab(ttk.Frame):
                     self.log(f"📊 QTD para envio: {p['QTD']}, QTD Total: {p['QTD_total']}", "INFO")
                 
                     etapa_atual = 'Montagem'
-                    if executor is None:
-                        montado = gprint_montar_item_miolo(p, sessao_temp, sangria_mm, opcoes['comprimir'])
-                    else:
-                        # Limita também os PDFs prontos aguardando sua vez no envio.
-                        while (proximo < len(self.processos)
-                               and len(futuros) < paralelo
-                               and not self.cancelamento.is_set()):
-                            futuros[proximo] = executor.submit(
-                                gprint_montar_item_miolo, self.processos[proximo],
-                                sessao_temp, sangria_mm, opcoes['comprimir'])
-                            proximo += 1
-                        if self.cancelamento.is_set():
+                    # Limita também os PDFs prontos aguardando sua vez no envio.
+                    while (proximo < len(self.processos)
+                           and len(futuros) < paralelo
+                           and not self.cancelamento.is_set()):
+                        futuros[proximo] = executor.submit(
+                            gprint_montar_item_miolo, self.processos[proximo],
+                            sessao_temp, sangria_mm, opcoes['comprimir'])
+                        proximo += 1
+                    if self.cancelamento.is_set():
+                        break
+                    futuro = futuros.pop(i)
+                    while not self.cancelamento.is_set():
+                        try:
+                            montado = futuro.result(timeout=0.1)
                             break
-                        futuro = futuros.pop(i)
-                        while not self.cancelamento.is_set():
-                            try:
-                                montado = futuro.result(timeout=0.1)
+                        except FutureTimeout:
+                            if futuro.done():
+                                montado = futuro.result()
                                 break
-                            except FutureTimeout:
-                                if futuro.done():
-                                    montado = futuro.result()
-                                    break
 
                     if self.cancelamento.is_set():
                         break
@@ -4151,6 +4244,7 @@ class MioloTab(ttk.Frame):
             self.finalizando = False
 
     def _mostrar_resultado_miolo(self, dados, pendentes, erro):
+        self._progresso_miolo = None
         self.indicadores_miolo.finalizar()
         self.btn_processar.config(state='normal', text='▶ Processar e Enviar')
         self.btn_select.config(state='normal')
@@ -5764,6 +5858,7 @@ def grampo(input_path, output_path, output_width, output_height,
             pass
 
     return True
+@gprint_pdf_local
 def gprint_mesclar_capas(itens, destino):
     """Repete cada documento inteiro para preservar a sequência frente/verso."""
     with fitz.open() as agrupado:
@@ -5849,12 +5944,18 @@ class Application:
         self.style = estilo
         self.repositorio_equipamentos = GPrintEquipamentosRepository()
         self.equipamentos_cache = []
+        self._consulta_equipamentos = False
+        self._consulta_equipamentos_em = time.monotonic()
+        self._recarregar_equipamentos = False
+        self._resultado_equipamentos = queue.SimpleQueue()
         self.logo_path = r"Q:\___LISTA DE PRIORIDADES\GUILHERME\GPrint.png"
         
         # Controle de progresso
         self.processamento_em_andamento = False
         self.cancelamento_capa = threading.Event()
         self.tempo_inicio = 0
+        self._progresso_capa = None
+        self._progresso_capa_exibido = None
         self.log_queue = queue.Queue()
         
         self.setup_ui()
@@ -6087,7 +6188,12 @@ class Application:
         # Aba Refazer
         self.aba_refazer = RefazerTab(self.notebook, self)
         self.notebook.add(self.aba_refazer, text="Refazer")
-        
+
+        self.aba_preimpressao = None
+        if self.conta.preimpressao:
+            self.aba_preimpressao = ttk.Frame(self.notebook)
+            self.notebook.add(self.aba_preimpressao, text="Pré-Impressão")
+
         self.aba_perfil = GPrintPerfilTab(self.notebook, self)
         self.notebook.add(self.aba_perfil, text="Perfil")
         self.aba_config = None
@@ -6097,25 +6203,11 @@ class Application:
         self.notebook.bind('<<NotebookTabChanged>>', self._ao_mudar_aba_configuracoes, add='+')
  
     def iniciar_cadastro_equipamentos(self):
-        """Inicializacao em thread para nao prender a janela se a rede cair."""
-        def tarefa():
-            try:
-                self.repositorio_equipamentos.preparar_banco()
-                equipamentos = self.repositorio_equipamentos.listar_equipamentos()
-                self.root.after(0, lambda: self._cadastro_carregado(equipamentos))
-            except Exception as exc:
-                logging.warning('Cadastro central indisponivel: %s', exc)
-                self.root.after(0, lambda: messagebox.showwarning(
-                    'GPrint - Equipamentos indisponiveis',
-                    'Nao foi possivel acessar o cadastro central de equipamentos.\n'
-                    'Verifique se a pasta producao esta online.\n'
-                    'Se persistir, informe o Guilherme.'))
-        threading.Thread(target=tarefa, daemon=True).start()
+        self.atualizar_listas_equipamentos(inicial=True)
 
     def _cadastro_carregado(self, equipamentos):
         """Cadastro inicial pede acesso restrito; uso normal nao pede senha."""
-        self.equipamentos_cache = equipamentos
-        self.atualizar_listas_equipamentos()
+        self._aplicar_equipamentos(equipamentos)
         self.aba_refazer.atualizar_setores_refazer()
         if not equipamentos and self.conta.admin:
             self.notebook.select(self.aba_config)
@@ -6136,42 +6228,77 @@ class Application:
             self.aba_refazer.atualizar_destinos_refazer()
             self.aba_refazer.atualizar_setores_refazer()
             self.aba_refazer.carregar_clientes()
-        if aba_atual in (str(self.aba_principal),str(self.aba_miolo),str(self.aba_hotfolder)):
-            try:
-                self.atualizar_listas_equipamentos()
-            except Exception:
-                pass
+        if aba_atual in (str(self.aba_principal), str(self.aba_miolo), str(self.aba_hotfolder)):
+            self.atualizar_listas_equipamentos(forcar=False)
+            if aba_atual == str(self.aba_hotfolder):
+                self.aba_hotfolder.on_machine_change(preservar=True)
 
-    def atualizar_listas_equipamentos(self):
+    def atualizar_listas_equipamentos(self, *, forcar=True, inicial=False):
+        if self._consulta_equipamentos:
+            self._recarregar_equipamentos |= forcar and not inicial
+            return
+        if not forcar and time.monotonic() - self._consulta_equipamentos_em < 15:
+            return
+        self._consulta_equipamentos = True
+
+        def consultar():
+            equipamentos = None
+            try:
+                if inicial:
+                    self.repositorio_equipamentos.preparar_banco()
+                equipamentos = self.repositorio_equipamentos.listar_equipamentos()
+            except Exception:
+                logging.exception('Cadastro de equipamentos indisponível.')
+            self._resultado_equipamentos.put((equipamentos, inicial))
+
+        threading.Thread(target=consultar, daemon=True).start()
+        self.root.after(100, self._verificar_equipamentos)
+
+    def _verificar_equipamentos(self):
         try:
-            todos = self.repositorio_equipamentos.listar_equipamentos()
-            self.equipamentos_cache = todos
-            capas = [x for x in todos if x['tipo'] in ('CAPA','AMBOS')]
-            miolos = [x for x in todos if x['tipo'] in ('MIOLO','AMBOS')]
-            self.equipamentos_capa = {gprint_nome_maquina(x):x for x in capas}
-            anterior = self.equipamento_capa_var.get()
-            nomes = list(self.equipamentos_capa)
-            self.combo_equipamento_capa.configure(values=nomes)
-            if anterior in nomes:
-                self.equipamento_capa_var.set(anterior)
-            elif len(nomes) == 1:
-                self.equipamento_capa_var.set(nomes[0])
-            else:
-                self.equipamento_capa_var.set('')
-            self.aba_miolo.atualizar_equipamentos(miolos)
-            self.aba_hotfolder.atualizar_equipamentos(todos)
-            if self.notebook.select() == str(self.aba_hotfolder) and self.aba_hotfolder.machine_var.get():
-                self.aba_hotfolder.on_machine_change()
-            if hasattr(self, 'aba_historico'):
-                anterior_maquina = self.aba_historico.maquina_combo.get()
-                maquinas_historico = ['Todas'] + [gprint_nome_maquina(x) for x in todos]
-                self.aba_historico.maquina_combo.configure(values=maquinas_historico)
-                self.aba_historico.maquina_combo.set(
-                    anterior_maquina if anterior_maquina in maquinas_historico else 'Todas')
-            return todos
-        except Exception as exc:
-            logging.warning('Cadastro de equipamentos indisponivel: %s', exc)
-            return []
+            equipamentos, inicial = self._resultado_equipamentos.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._verificar_equipamentos)
+            return
+        self._consulta_equipamentos = False
+        self._consulta_equipamentos_em = time.monotonic()
+        try:
+            if equipamentos is None:
+                if inicial:
+                    messagebox.showwarning('GPrint - Equipamentos', 'Cadastro central indisponível.', parent=self.root)
+            elif inicial:
+                self._cadastro_carregado(equipamentos)
+            elif equipamentos != self.equipamentos_cache or not hasattr(self, 'equipamentos_capa'):
+                self._aplicar_equipamentos(equipamentos)
+        finally:
+            if self._recarregar_equipamentos:
+                self._recarregar_equipamentos = False
+                self.atualizar_listas_equipamentos()
+
+    def _aplicar_equipamentos(self, todos):
+        self.equipamentos_cache = todos
+        capas = [x for x in todos if x['tipo'] in ('CAPA','AMBOS')]
+        miolos = [x for x in todos if x['tipo'] in ('MIOLO','AMBOS')]
+        self.equipamentos_capa = {gprint_nome_maquina(x):x for x in capas}
+        anterior = self.equipamento_capa_var.get()
+        nomes = list(self.equipamentos_capa)
+        self.combo_equipamento_capa.configure(values=nomes)
+        if anterior in nomes:
+            self.equipamento_capa_var.set(anterior)
+        elif len(nomes) == 1:
+            self.equipamento_capa_var.set(nomes[0])
+        else:
+            self.equipamento_capa_var.set('')
+        self.aba_miolo.atualizar_equipamentos(miolos)
+        self.aba_hotfolder.atualizar_equipamentos(todos)
+        if self.notebook.select() == str(self.aba_hotfolder) and self.aba_hotfolder.machine_var.get():
+            self.aba_hotfolder.on_machine_change(preservar=True)
+        if hasattr(self, 'aba_historico'):
+            anterior_maquina = self.aba_historico.maquina_combo.get()
+            maquinas_historico = ['Todas'] + [gprint_nome_maquina(x) for x in todos]
+            self.aba_historico.maquina_combo.configure(values=maquinas_historico)
+            self.aba_historico.maquina_combo.set(
+                anterior_maquina if anterior_maquina in maquinas_historico else 'Todas')
 
     def criar_interface_principal(self, parent):
         parent.columnconfigure(0, weight=1)
@@ -6271,18 +6398,13 @@ class Application:
 
     # ==================== MÉTODOS DE LOG NA INTERFACE ====================
     def atualizar_log_queue(self):
-        try:
-            while True:
-                msg = self.log_queue.get_nowait()
-                self.log_text.configure(state='normal')
-                self.log_text.insert(tk.END, msg + '\n')
-                self.log_text.see(tk.END)
-                self.log_text.configure(state='disabled')
-        except queue.Empty:
-            pass
-        finally:
-            self.root.after(100, self.atualizar_log_queue)
-    
+        progresso = self._progresso_capa
+        if progresso is not None and progresso != self._progresso_capa_exibido:
+            self.atualizar_progresso_ui(*progresso)
+            self._progresso_capa_exibido = progresso
+        gprint_exibir_lote_log(self.log_queue, self.log_text)
+        self.root.after(100, self.atualizar_log_queue)
+
     def adicionar_log(self, mensagem):
         self.log_queue.put(mensagem)
     
@@ -6358,7 +6480,6 @@ class Application:
         self.progress_bar['value'] = percentual
         self.progress_percent_label.config(text=f"{int(percentual)}%")
         self.adicionar_log(texto)
-        self.root.update_idletasks()
     
     def cancelar_capa(self):
         if self.processamento_em_andamento:
@@ -6367,6 +6488,8 @@ class Application:
             self.status_label.config(text="Cancelando… aguardando a etapa em andamento")
 
     def finalizar_processamento(self, sucesso=True, cancelado=False):
+        self._progresso_capa = None
+        self._progresso_capa_exibido = None
         self.processamento_em_andamento = False
         self.indicadores_capa.finalizar()
         self.btn_processar.config(state=NORMAL)
@@ -6409,7 +6532,7 @@ class Application:
                         origem = os.path.join(linha['CAMINHO'], linha['ARQUIVO'])
                         if not origem.lower().endswith('.pdf') or linha['QTD'] < 1:
                             raise ValueError("A linha precisa indicar um PDF e pelo menos uma capa.")
-                        with fitz.open(origem) as pdf:
+                        with _GPRINT_PDF_LOCAL, fitz.open(origem) as pdf:
                             frente_verso = pdf.page_count > 1
                         fila = linha['FILACOLOR']
                         formato = fila[:-3] if fila.upper().endswith('_FV') else fila
@@ -6434,8 +6557,7 @@ class Application:
                         self.registrar_log_sqlite(self._dados_capa(
                             chave[0], linha['ARQUIVO'], linha['FILACOLOR'], linha['QTD'], usuario,
                             'capa_marcacao', 'Montagem Erro', erro=str(erro), identific=linha['IDENTIFIC']))
-                    self.root.after(0, self.atualizar_progresso_ui, 80 * indice / total,
-                                    f"Preparando capas: {indice}/{total}")
+                    self._progresso_capa = (80 * indice / total, f"Preparando capas: {indice}/{total}")
 
                 for indice, ((txt, identific, fila), itens) in enumerate(grupos.items(), 1):
                     if self.cancelamento_capa.is_set():
@@ -6489,8 +6611,7 @@ class Application:
                         self.cancelamento_capa.wait(1)
                     else:
                         self.registrar_log_sqlite(dados)
-                    self.root.after(0, self.atualizar_progresso_ui, 80 + 20 * indice / len(grupos),
-                                    f"Mesclando capas: {indice}/{len(grupos)}")
+                    self._progresso_capa = (80 + 20 * indice / len(grupos), f"Mesclando capas: {indice}/{len(grupos)}")
         except Exception as erro:
             logging.exception("Falha no processamento de capas")
             falhas_txt.append(str(erro))
@@ -6821,7 +6942,7 @@ def gprint_validar_preferencias(valores):
         raise ValueError('Preferências inválidas.')
     resultado = {}
     for chave, valor in valores.items():
-        if chave not in DEFAULT_CONFIG or chave == 'montagens_simultaneas_miolo':
+        if chave not in DEFAULT_CONFIG or chave in GPRINT_CONFIG_ESTACAO:
             continue
         if chave in ('cor_fosco', 'cor_brilho'):
             valido = (isinstance(valor, (list, tuple)) and len(valor) == 3
@@ -6846,11 +6967,37 @@ def carregar_configuracoes():
     try:
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, 'r') as f:
-                valor = json.load(f).get('montagens_simultaneas_miolo', 1)
-                return dict(DEFAULT_CONFIG, montagens_simultaneas_miolo=valor)
+                dados = json.load(f)
+                montagens = dados.get('montagens_simultaneas_miolo', 1)
+                envios = dados.get('envios_lpr_simultaneos', 0)
+                if type(envios) is not int or envios < 0:
+                    envios = 0
+                return dict(DEFAULT_CONFIG, montagens_simultaneas_miolo=montagens, envios_lpr_simultaneos=envios)
     except (ValueError, OSError, AttributeError) as erro:
         logging.warning('Não foi possível carregar a configuração da estação: %s', erro)
     return DEFAULT_CONFIG.copy()
+
+
+def gprint_salvar_limite_envios(quantidade):
+    destino = Path(CONFIG_FILE)
+    dados = json.loads(destino.read_text(encoding='utf-8')) if destino.exists() else {}
+    if not isinstance(dados, dict):
+        raise ValueError('A configuração desta estação precisa ser um objeto JSON.')
+    dados['envios_lpr_simultaneos'] = quantidade
+    temporario = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=destino.parent,
+                                         suffix='.tmp', delete=False) as arquivo:
+            temporario = arquivo.name
+            json.dump(dados, arquivo, ensure_ascii=False, indent=2)
+        os.replace(temporario, destino)
+    finally:
+        if temporario is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(temporario)
+    with _GPRINT_LPR_CONDICAO:
+        CONFIG['envios_lpr_simultaneos'] = quantidade
+        _GPRINT_LPR_CONDICAO.notify_all()
 
 
 def verificar_data_limite():
@@ -6926,6 +7073,7 @@ def referencia_capa(pagina):
     return area if conteudo.is_empty else conteudo
 
 
+@gprint_pdf_local
 def adicionar_marca_dagua(
     pdf_path, laminacao, codigoacab, identific, filacolor, *,
     propagar_erro=False, texto_refazer=None, caminho_saida=None,
@@ -7353,25 +7501,59 @@ class HotfolderTab(ttk.Frame):
         # A consulta das filas fica sob demanda, para evitar rede na abertura.
         maquina=self.equipamentos_disponiveis.get(self.machine_var.get())
         self.ip_label.configure(text=f"IP: {maquina['ip']}" if maquina else 'IP: ---')
+        self._id_filas_carregadas = self._id_filas_pendente = None
+        self.filas_disponiveis = {}
         self.format_cb.configure(values=[])
         self.format_cb.set('')
 
-    def on_machine_change(self, event=None):
-        maquina=self.equipamentos_disponiveis.get(self.machine_var.get()) if hasattr(self,'equipamentos_disponiveis') else None
+    def on_machine_change(self, event=None, *, preservar=False):
+        maquina = getattr(self, 'equipamentos_disponiveis', {}).get(self.machine_var.get())
         if not maquina:
+            self._id_filas_pendente = None
             self.ip_label.configure(text='IP: ---')
+            self.filas_disponiveis = {}
             self.format_cb.configure(values=[])
             self.format_cb.set('')
             return
+        maquina_id = maquina['id']
+        if preservar and (getattr(self, '_id_filas_pendente', None) == maquina_id
+                         or (getattr(self, '_id_filas_carregadas', None) == maquina_id
+                             and time.monotonic() - self._filas_carregadas_em < 15)):
+            return
+        token = self._consulta_filas_token = object()
+        self._id_filas_pendente = maquina_id
         self.ip_label.configure(text=f"IP: {maquina['ip']}")
-        try:
-            filas=self.app.repositorio_equipamentos.listar_filas(maquina['id'])
-        except Exception as exc:
-            self.log(f'Cadastro de filas indisponivel: {exc}')
-            filas=[]
-        self.filas_disponiveis={r['nome']:r for r in filas}
-        self.format_cb.configure(values=list(self.filas_disponiveis))
+        fila_anterior = self.format_cb.get() if preservar else ''
+        self.filas_disponiveis = {}
+        self.format_cb.configure(values=[])
         self.format_cb.set('')
+        resposta = queue.SimpleQueue()
+
+        def buscar():
+            try:
+                resposta.put((self.app.repositorio_equipamentos.listar_filas(maquina_id), None))
+            except Exception as erro:
+                resposta.put(([], str(erro)))
+
+        def aplicar():
+            if token is not self._consulta_filas_token or self._id_filas_pendente != maquina_id:
+                return
+            try:
+                filas, erro = resposta.get_nowait()
+            except queue.Empty:
+                self.after(100, aplicar)
+                return
+            self._id_filas_pendente = None
+            self._id_filas_carregadas = maquina_id if erro is None else None
+            self._filas_carregadas_em = time.monotonic()
+            if erro:
+                self.log(f'Cadastro de filas indisponível: {erro}')
+            self.filas_disponiveis = {r['nome']: r for r in filas}
+            self.format_cb.configure(values=list(self.filas_disponiveis))
+            self.format_cb.set(fila_anterior if fila_anterior in self.filas_disponiveis else '')
+
+        threading.Thread(target=buscar, daemon=True).start()
+        self.after(100, aplicar)
 
     def on_drop(self, event):
         files = re.findall(r'\{.*?\}|\S+', event.data)
@@ -7494,7 +7676,7 @@ class HotfolderTab(ttk.Frame):
             cmd = f'lpr -S {ip} -P "{queue_name}" -J "{fictitious}" "{temp_path}"'
             self.log(f"Enviando: {fictitious} para {ip} (fila: {queue_name})")
             try:
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=90)
+                result = gprint_executar_lpr(ip, cmd, shell=True, capture_output=True, text=True, timeout=90)
                 if result.returncode == 0:
                     success += 1
                     self.log(f"✓ OK: {fictitious}")
@@ -8064,6 +8246,7 @@ class RefazerTab(ttk.Frame):
             return 'um_na_folha'
         raise ValueError(f'Tipo de montagem do Refazer desconhecido: {tipo}')
 
+    @gprint_pdf_local
     def montar_pdf(self, entrada, saida, tipo, quantidade=1, lote='', nome_original=None,
                    sangria_mm=None):
         """Reutiliza montagem, marcas e identificação da aba Miolo.
@@ -8100,6 +8283,7 @@ class RefazerTab(ttk.Frame):
                 raise RuntimeError('A montagem do miolo não gerou um PDF válido.')
         return modo
 
+    @gprint_pdf_local
     def adicionar_marca_dagua(self, caminho_pdf, texto, distancia_mm=3, caminho_saida=None):
         if not caminho_pdf.lower().endswith('.pdf'):
             return
@@ -8179,12 +8363,14 @@ class RefazerTab(ttk.Frame):
             if entrada != saida:
                 shutil.copy(entrada, saida)
 
-    def listar_pastas(self, diretorio, reverse=False):
+    def listar_pastas(self, diretorio, reverse=False, *, propagar_erro=False):
         try:
             pastas = [p for p in os.listdir(diretorio) if os.path.isdir(os.path.join(diretorio, p))]
             pastas.sort(reverse=reverse)
             return pastas
         except Exception as e:
+            if propagar_erro:
+                raise
             messagebox.showerror("Erro", str(e), parent=self)
             return []
 
@@ -8745,7 +8931,7 @@ class RefazerTab(ttk.Frame):
                 if not copia.read(5).startswith(b'%PDF-'):
                     return False, 'Arquivo temporário não é um PDF válido.'
             comando = ['lpr', '-S', maquina['ip'], '-P', fila, '-J', nome_trabalho, pdf_temp]
-            resultado = subprocess.run(comando, capture_output=True, text=True, timeout=120)
+            resultado = gprint_executar_lpr(maquina['ip'], comando, capture_output=True, text=True, timeout=120)
             if resultado.returncode != 0:
                 return False, (resultado.stderr or resultado.stdout or
                                f'Código de saída {resultado.returncode}').strip()
@@ -8757,11 +8943,10 @@ class RefazerTab(ttk.Frame):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-    def _enviar_resultados_refazer(self, trabalhos):
+    def _enviar_resultados_refazer(self, trabalhos, progresso):
         """Envia em sequência e registra o resultado de todas as cópias de cada PDF."""
         total = sum(destino['envios'] for _, destino, _ in trabalhos)
-        self.progress['maximum'] = max(1, total)
-        self.progress['value'] = 0
+        progresso(0, max(1, total), f'Enviando: 0/{total}')
         enviados = 0
         posicao = 0
         falhas = []
@@ -8772,8 +8957,7 @@ class RefazerTab(ttk.Frame):
             aceitos = 0
             erros = []
             for copia in range(1, quantidade + 1):
-                self.progress_label.configure(text=f'Enviando: {posicao + copia}/{total}')
-                self.update_idletasks()
+                progresso(posicao + copia - 1, total, f'Enviando: {posicao + copia}/{total}')
                 timeout = False
                 try:
                     ok, detalhe = self._enviar_refazer_lpr(arquivo, destino)
@@ -8801,7 +8985,6 @@ class RefazerTab(ttk.Frame):
                                  destino['maquina']['nome'], destino['fila'])
                 else:
                     erros.append(f'cópia {copia}: {detalhe}')
-                self.progress['value'] = posicao + copia
                 if posicao + copia < total:
                     time.sleep(1.5)
             enviados += aceitos
@@ -8819,7 +9002,7 @@ class RefazerTab(ttk.Frame):
                 logging.exception('Refazer: erro ao registrar retorno do LPR localmente')
                 falhas.append('Falha ao registrar o resultado no historico local.')
             posicao += quantidade
-            self.progress['value'] = posicao
+            progresso(posicao, total, f'Enviando: {posicao}/{total}')
         return enviados, falhas
 
 
@@ -8873,12 +9056,36 @@ class RefazerTab(ttk.Frame):
     def atualizar_subpastas(self, event=None):
         cliente = self.pasta_var.get()
         base = self._clientes_por_pasta.get(cliente)
-        self.lotes_disponiveis = self.listar_pastas(base[0], reverse=True) if base else []
+        pedido = self._consulta_lotes_refazer = object()
+        self.lotes_disponiveis = []
         self.busca_lote_var.set("")
-        if self.lotes_disponiveis:
-            self.cb_lote.current(0)
-        else:
-            self.cb_lote.set("")
+        self.cb_lote.configure(values=())
+        self.cb_lote.set("")
+        if not base:
+            return
+        resposta = queue.SimpleQueue()
+
+        def buscar():
+            try:
+                resposta.put(self.listar_pastas(base[0], reverse=True, propagar_erro=True))
+            except Exception:
+                logging.exception('Não foi possível listar os lotes do cliente %s.', cliente)
+                resposta.put([])
+
+        def aplicar():
+            if self._consulta_lotes_refazer is not pedido:
+                return
+            try:
+                self.lotes_disponiveis = resposta.get_nowait()
+            except queue.Empty:
+                self.after(100, aplicar)
+                return
+            self._filtrar_lotes()
+            if self.lotes_disponiveis:
+                self.cb_lote.current(0)
+
+        threading.Thread(target=buscar, daemon=True).start()
+        self.after(100, aplicar)
 
     def _filtrar_lotes(self, *_):
         termo = self.busca_lote_var.get().strip().casefold()
@@ -9064,6 +9271,8 @@ class RefazerTab(ttk.Frame):
 
     def _aplicar_edicao_em_linhas(self, iids):
         """Atualiza setor/máquina/fila sem misturar filas de equipamentos distintos."""
+        if self._refazer_em_execucao:
+            return
         self._finalizar_editor_refazer()
         if not iids:
             messagebox.showinfo('GPrint - Refazer', 'Selecione pelo menos uma linha.', parent=self)
@@ -9226,24 +9435,57 @@ class RefazerTab(ttk.Frame):
                     self._finalizar_editor_refazer(cancelar=True, editor_esperado=w))
 
     def executar(self):
-        """Bloqueia execução duplicada; sempre restaura o botão, mesmo após falha."""
         if self._refazer_em_execucao or not self.app.permitir_trabalho():
             return
         self._refazer_em_execucao = True
         self.btn_processar.configure(state='disabled')
+        iniciado = False
         try:
-            self._executar_refazer_impl()
+            iniciado = self._executar_refazer_impl()
         except Exception as exc:
-            logging.exception('Falha ao preparar o Refazer')
-            messagebox.showerror('GPrint - Refazer',
-                                 'Não foi possível concluir o processamento.\n' + str(exc),
-                                 parent=self)
+            self._erro_refazer(exc)
         finally:
-            # Zera inclusive se houver cancelamento ou erro de banco.
-            self.progress['value'] = 0
-            self.progress_label.configure(text='0/0')
-            self._refazer_em_execucao = False
-            self.btn_processar.configure(state='normal')
+            if not iniciado:
+                self._liberar_refazer()
+
+    def _erro_refazer(self, exc):
+        logging.error('Falha no Refazer', exc_info=exc)
+        messagebox.showerror('GPrint - Refazer',
+                             'Não foi possível concluir o processamento.\n' + str(exc),
+                             parent=self)
+
+    def _liberar_refazer(self):
+        self.progress['value'] = 0
+        self.progress_label.configure(text='0/0')
+        self._refazer_em_execucao = False
+        self.btn_processar.configure(state='normal')
+
+    def _aguardar_refazer(self, resposta):
+        if self._progresso_refazer is not None:
+            valor, total, texto = self._progresso_refazer
+            self.progress.configure(maximum=max(1, total), value=valor)
+            self.progress_label.configure(text=texto)
+        try:
+            resumo, alerta, erro = resposta.get_nowait()
+        except queue.Empty:
+            self.after(100, self._aguardar_refazer, resposta)
+            return
+
+        try:
+            if self._refazer_fila_concluida:
+                self._esvaziar_fila()
+            if erro is not None:
+                if self.app.permitir_trabalho():
+                    self._erro_refazer(erro)
+                return
+            self.status_var.set('Pronto para o próximo Refazer')
+            if self.app.permitir_trabalho():
+                (messagebox.showwarning if alerta else messagebox.showinfo)(
+                    'GPrint - Resultado do Refazer', resumo, parent=self)
+            else:
+                logging.info('Refazer: %s', resumo)
+        finally:
+            self._liberar_refazer()
 
     def mostrar_resumo_perdas(self):
         if not self.app.conta.admin or not self.app.permitir_trabalho():
@@ -9278,14 +9520,34 @@ class RefazerTab(ttk.Frame):
         operador = self.app.conta.login
         sangria_miolo = obter_sangria_padrao_miolo()
 
-        # Inicializa a fila DURAVEL antes de copiar ou montar qualquer PDF.
-        try:
-            self.repositorio_refazer.preparar_local()
-        except (OSError, sqlite3.Error) as exc:
-            messagebox.showerror('GPrint - Refazer',
-                f'Nao foi possivel preparar o banco LOCAL de retrabalhos.\n{exc}\n'
-                'Nenhum processamento foi iniciado.', parent=self)
-            return
+        enviar_automatico = self.enviar_refazer_var.get()
+        itens = [(iid, self.tree_edicao.item(iid, 'values'), dict(self._fila_refazer[iid]))
+                 for iid in iids]
+        setores = dict(self._setores_refazer)
+        resposta = queue.SimpleQueue()
+        self._progresso_refazer = (0, len(itens), 'Preparando Refazer…')
+        self._refazer_fila_concluida = False
+
+        def executar_lote():
+            try:
+                resumo, alerta = self._processar_lote_refazer(
+                    itens, setores, plano_destinos, total_envios, operador, sangria_miolo, enviar_automatico)
+            except Exception as exc:
+                logging.exception('Falha no processamento do Refazer.')
+                resposta.put((None, False, exc))
+            else:
+                resposta.put((resumo, alerta, None))
+
+        threading.Thread(target=executar_lote, daemon=True).start()
+        self.after(100, self._aguardar_refazer, resposta)
+        return True
+
+    def _processar_lote_refazer(self, itens, setores, plano_destinos, total_envios,
+                                operador, sangria_miolo, enviar_automatico):
+        def progresso(valor, total, texto):
+            self._progresso_refazer = (valor, total, texto)
+
+        self.repositorio_refazer.preparar_local()
         sessao_id = str(uuid.uuid4())
 
         copias_capas = []
@@ -9293,29 +9555,24 @@ class RefazerTab(ttk.Frame):
         arquivos_para_envio = []
         processados = 0
 
-        total_itens = len(iids)
+        total_itens = len(itens)
         destinos_ocupados = set()
         relacionados = []
-        self.progress["maximum"] = total_itens
-        self.progress["value"] = 0
-        self.progress_label.config(text=f"Copiando: 0/{total_itens}")
-        self.update_idletasks()
+        progresso(0, total_itens, f"Copiando: 0/{total_itens}")
 
-        for idx, iid in enumerate(iids, start=1):
-            valores = self.tree_edicao.item(iid, "values")
+        for idx, (iid, valores, item_original) in enumerate(itens, start=1):
             nome = valores[0]
             qtd = valores[2]
             setor = valores[3]
             maquina = valores[4]
 
-            item_original = self._fila_refazer[iid]
             cliente, lote, pasta_lote = (item_original[k] for k in ('cliente', 'lote', 'pasta_lote'))
             tipo_atual = item_original['tipo']
             destino_impressao = plano_destinos.get(iid)
             if destino_impressao:
                 destino_impressao.update(lote=lote, pasta_lote=pasta_lote, tipo=tipo_atual,
                                          quantidade=int(qtd), cliente=cliente)
-            tratamento = self._setores_refazer[setor]
+            tratamento = setores[setor]
             registro_id = self.repositorio_refazer.registrar(
                 sessao_id=sessao_id, cliente=cliente, lote=lote,
                 arquivo_original=nome, codigo=str(valores[1]), tipo=tipo_atual,
@@ -9360,9 +9617,7 @@ class RefazerTab(ttk.Frame):
             if relacionado:
                 relacionados.append((relacionado, pasta_lote, tipo_outro))
 
-            self.progress["value"] = idx
-            self.progress_label.config(text=f"Copiando: {idx}/{total_itens}")
-            self.update_idletasks()
+            progresso(idx, total_itens, f"Copiando: {idx}/{total_itens}")
 
         for origem, pasta_lote, tipo in relacionados:
             chave_destino = (ntpath.normcase(pasta_lote), tipo, ntpath.normcase(os.path.basename(origem)))
@@ -9373,10 +9628,7 @@ class RefazerTab(ttk.Frame):
         # Etapa 2: montagem e identificação das capas
         total_capas = len(copias_capas)
         if total_capas > 0:
-            self.progress["maximum"] = total_capas
-            self.progress["value"] = 0
-            self.progress_label.config(text=f"Capas: 0/{total_capas}")
-            self.update_idletasks()
+            progresso(0, total_capas, f"Capas: 0/{total_capas}")
             for idx, (destino, nome_base, tratamento, destino_impressao, registro_id,
                       quantidade, lote, origem_pdf, fila) in enumerate(copias_capas, start=1):
                 try:
@@ -9409,21 +9661,15 @@ class RefazerTab(ttk.Frame):
                     self.repositorio_refazer.registrar(
                         id=registro_id, montagem_status='FALHOU', erro=str(e))
                     print(f"Erro na marca d'água/contornos de {nome_base}: {e}")
-                self.progress["value"] = idx
-                self.progress_label.config(text=f"Capas: {idx}/{total_capas}")
-                self.update_idletasks()
+                progresso(idx, total_capas, f"Capas: {idx}/{total_capas}")
 
         # Etapa 3: processar miolos
         total_miolos = len(miolos_info)
         if total_miolos > 0:
-            self.progress["maximum"] = total_miolos
-            self.progress["value"] = 0
-            self.progress_label.config(text=f"Miolos: 0/{total_miolos}")
-            self.update_idletasks()
+            progresso(0, total_miolos, f"Miolos: 0/{total_miolos}")
 
             for idx, (copia_dest, nome_base, acab, fmt_miolo, tratamento, destino_impressao, registro_id, quantidade, lote) in enumerate(miolos_info, start=1):
-                self.progress_label.config(text=f"Miolo {idx}/{total_miolos}: {nome_base}")
-                self.update_idletasks()
+                progresso(idx - 1, total_miolos, f"Miolo {idx}/{total_miolos}: {nome_base}")
                 try:
                     arquivo_final_refazer = copia_dest
                     tipo_montagem = None
@@ -9487,22 +9733,18 @@ class RefazerTab(ttk.Frame):
                         id=registro_id, montagem_status='FALHOU', erro=str(e))
                     print(f"Erro ao processar miolo {nome_base}: {e}")
 
-                self.progress["value"] = idx
-                self.update_idletasks()
+                progresso(idx, total_miolos, f"Miolos: {idx}/{total_miolos}")
 
-        self._esvaziar_fila()
+        self._refazer_fila_concluida = True
         enviados, falhas = (0, [])
         if plano_destinos:
-            enviados, falhas = self._enviar_resultados_refazer(arquivos_para_envio)
+            enviados, falhas = self._enviar_resultados_refazer(arquivos_para_envio, progresso)
             if len(arquivos_para_envio) < len(plano_destinos):
                 falhas.append(f'{len(plano_destinos)-len(arquivos_para_envio)} arquivo(s) sem PDF pronto para envio.')
             gprint_sincronizar_pendentes(self.app.log_db_path, root=self.app.root)
         # Registros novos e pendentes de execucoes anteriores sao sincronizados.
         sincronizados, erro_sincronizacao = self.repositorio_refazer.sincronizar()
         pendentes = self.repositorio_refazer.pendentes()
-        self.progress['value'] = 0
-        self.progress_label.configure(text='0/0')
-        self.status_var.set('Pronto para o próximo Refazer')
         if plano_destinos:
             resumo = (f'{processados} arquivo(s) preparados.\n'
                       f'{enviados}/{total_envios} envio(s) aceitos pelo LPR.\n')
@@ -9510,18 +9752,14 @@ class RefazerTab(ttk.Frame):
                 resumo += f'{len(falhas)} falha(s) no envio/registro.\n' + '\n'.join(falhas[:5])
         else:
             resumo = f'{processados} arquivo(s) preparados.\n'
-            resumo += ('Nenhuma cópia solicitada para envio.' if self.enviar_refazer_var.get()
+            resumo += ('Nenhuma cópia solicitada para envio.' if enviar_automatico
                        else 'Envio às impressoras desativado.')
         if pendentes:
             resumo += (f'\n\nATENÇÃO: {pendentes} registro(s) permanecem no computador.'
                        '\nVerifique a rede da produção e informe o Guilherme.')
         else:
             resumo += f'\n\nHistórico de retrabalho sincronizado ({sincronizados} registro(s)).'
-        if self.app.permitir_trabalho():
-            (messagebox.showwarning if falhas or pendentes else messagebox.showinfo)(
-                'GPrint - Resultado do Refazer', resumo, parent=self)
-        else:
-            logging.info('Refazer: %s', resumo)
+        return resumo, bool(falhas or pendentes)
 
 import os
 import csv
