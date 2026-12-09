@@ -5,9 +5,6 @@ from pathlib import Path
 import sys
 import multiprocessing
 
-if __name__ == "__main__":
-    multiprocessing.freeze_support()
-
 from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeout
 import shutil
 import time
@@ -2046,7 +2043,6 @@ class GPrintAcessos:
                 troca_pessoal INTEGER NOT NULL DEFAULT 0,
                 excluido INTEGER NOT NULL DEFAULT 0
             )""")
-            con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_unico ON contas(perfil) WHERE perfil='admin'")
             con.execute("""CREATE TABLE IF NOT EXISTS politica (
                 id INTEGER PRIMARY KEY CHECK(id=1), hora_saida TEXT NOT NULL DEFAULT ''
             )""")
@@ -2266,14 +2262,16 @@ class GPrintAcessos:
 
     def salvar(self, admin, login, perfil, ativo=True, senha=None, criar=False):
         login = self._login(login)
-        if perfil not in ('impressao', 'preimpressao'):
-            raise ValueError('Escolha Impressão ou Pré-impressão.')
-        credencial = self._nova_credencial(senha) if senha is not None else None
+        if perfil not in GPRINT_PERFIS or (perfil == 'admin' and not criar):
+            raise ValueError('Para alterar um perfil existente, escolha Impressão ou Pré-impressão.')
+        credencial = self._nova_credencial(senha, perfil) if senha is not None else None
         if criar and credencial is None:
             raise ValueError('Informe a senha inicial.')
         with self._conectar(escrita=True) as con:
             self._validar_conta(con, admin, admin=True)
             if criar:
+                if perfil == 'admin':
+                    con.execute('DROP INDEX IF EXISTS idx_admin_unico')
                 try:
                     con.execute('INSERT INTO contas(login,perfil,ativo,sal,segredo) VALUES (?,?,?,?,?)',
                                 (login, perfil, int(ativo), *credencial))
@@ -2427,7 +2425,7 @@ class GPrintAcessos:
         self._validar_conta(con, admin, admin=True, banco='acessos')
         contas = con.execute('SELECT * FROM origem_acessos.contas').fetchall()
         administradores = [linha['login'] for linha in contas if linha['perfil'] == 'admin']
-        if len(administradores) != 1:
+        if not administradores:
             raise ValueError('O backup de acessos precisa conter um administrador.')
         politica = con.execute('SELECT hora_saida FROM origem_acessos.politica WHERE id=1').fetchone()
         if politica is None or (politica[0] and not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', politica[0])):
@@ -2441,7 +2439,11 @@ class GPrintAcessos:
             if campo not in colunas:
                 con.execute(f'ALTER TABLE acessos.contas ADD COLUMN {campo} {definicao}')
 
-        logins = {administradores[0]: admin.login}
+        locais = {linha['login'] for linha in con.execute(
+            "SELECT login FROM acessos.contas WHERE perfil='admin'")}
+        logins = {login: login for login in administradores if login in locais}
+        if len(administradores) == 1 and not logins:
+            logins[administradores[0]] = admin.login
         for linha in contas:
             perfil = linha['perfil']
             if perfil == 'admin':
@@ -2450,8 +2452,8 @@ class GPrintAcessos:
             sal, segredo, _ = self._credencial_base(linha)
             excluida = self._excluida(linha)
             ativo = linha['ativo']
-            if login == admin.login:
-                raise ValueError(f'O login de operador {login} no backup coincide com o administrador atual.')
+            if login in locais:
+                raise ValueError(f'O login de operador {login} no backup coincide com uma conta administrativa.')
             if (perfil not in ('impressao', 'preimpressao') or ativo not in (0, 1)
                     or self._troca_pessoal(linha)
                     or not isinstance(sal, bytes) or not isinstance(segredo, bytes)
@@ -2554,7 +2556,7 @@ class GPrintCadastroContasTab(ttk.Frame):
         ttk.Label(formulario, text='Login').pack(side='left')
         ttk.Entry(formulario, textvariable=self.login, width=19).pack(side='left', padx=(6, 12))
         ttk.Combobox(formulario, textvariable=self.perfil, state='readonly', width=19,
-                     values=[GPRINT_PERFIS[p] for p in ('impressao', 'preimpressao')]).pack(side='left')
+                     values=list(GPRINT_PERFIS.values())).pack(side='left')
         ttk.Checkbutton(formulario, text='Ativo', variable=self.ativo).pack(side='left', padx=12)
         ttk.Button(formulario, text='Excluir conta', command=self._excluir, bootstyle='danger-outline'
                    ).pack(side='right')
@@ -2665,7 +2667,7 @@ class GPrintCadastroContasTab(ttk.Frame):
                     ativo = self.ativo.get()
             senha = None
             if criar or redefinir:
-                senha = gprint_solicitar_nova_senha(self, f'GPrint - Senha de {login}')
+                senha = gprint_solicitar_nova_senha(self, f'GPrint - Senha de {login}', perfil=perfil)
                 if senha is None or not self.app.permitir_trabalho():
                     return
             self.app.acessos.salvar(self.app.conta, login, perfil, ativo, senha, criar=criar)
@@ -3546,6 +3548,11 @@ class MioloTab(ttk.Frame):
             bootstyle="info-square-toggle"
         )
         self.chk_enviar_uma.pack(side="left", padx=(0, 5), pady=5)
+        self.identificar_envio_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            opcoes_miolo, text="Inserir identificação TXT_L1 no envio",
+            variable=self.identificar_envio_var, bootstyle="info-square-toggle"
+        ).pack(side="left", padx=5, pady=5)
 
         # ================= ARQUIVO =================
         file_frame = ttk.LabelFrame(
@@ -3752,6 +3759,7 @@ class MioloTab(ttk.Frame):
             'comprimir': self.comprimir_pdf_var.get(),
             'automatico': self.impressao_auto_var.get(),
             'uma_copia': self.enviar_uma_copia_var.get(),
+            'identificar_envio': self.identificar_envio_var.get(),
             'impressora': self.impressora_var.get(),
             'ip': self.equipamento_execucao['ip'],
         }
@@ -4019,6 +4027,8 @@ class MioloTab(ttk.Frame):
                         job_name = f"{p['NOMEFIC']}_{p['IDENTIFIC']}"
                     else:
                         job_name = p["NOMEFIC"]
+                    if opcoes['identificar_envio']:
+                        job_name = f"TXT{p['TXT_NUMERO']:02d}_L{p['LINHA']}_{job_name}"
                 
 
                     cliente_envio = gprint_identificar_cliente(p['IDENTIFIC'], p['CAMINHO'], lote)
@@ -5958,6 +5968,10 @@ class Application:
         self._progresso_capa_exibido = None
         self.log_queue = queue.Queue()
         
+        # Caminhos do banco SQLite (mesmo usado pelo Miolo)
+        self.log_db_path = GPRINT_BANCO_HISTORICO
+        self.log_db_local_path = os.path.join(os.path.expanduser("~"), "Desktop", "impressoes_fallback.db")
+
         self.setup_ui()
         self.root.after(600, self.iniciar_cadastro_equipamentos)
         self.setup_drag_and_drop()
@@ -5966,10 +5980,6 @@ class Application:
         self.root.after(1000, self._monitorar_sessao)
         self._thread_historico = None
         self.root.after(45_000, self._sincronizar_historico_periodicamente)
-
-        # Caminhos do banco SQLite (mesmo usado pelo Miolo)
-        self.log_db_path = GPRINT_BANCO_HISTORICO
-        self.log_db_local_path = os.path.join(os.path.expanduser("~"), "Desktop", "impressoes_fallback.db")
 
         # Alertar ao abrir, sem travar a interface quando a rede estiver lenta.
         self.root.after(900, lambda: threading.Thread(
@@ -6194,6 +6204,8 @@ class Application:
             self.aba_preimpressao = ttk.Frame(self.notebook)
             self.notebook.add(self.aba_preimpressao, text="Pré-Impressão")
 
+        if self.conta.admin:
+            self.notebook.add(GPrintMetricasTab(self.notebook, self), text="Métricas")
         self.aba_perfil = GPrintPerfilTab(self.notebook, self)
         self.notebook.add(self.aba_perfil, text="Perfil")
         self.aba_config = None
@@ -9951,9 +9963,23 @@ def gprint_tipo_historico_sql():
 GPRINT_FALHAS_ENVIO = ('Falha no envio', 'Timeout no envio', 'Falha no reenvio', 'Timeout no reenvio')
 
 
-def gprint_semana_perfil(hoje):
-    inicio = hoje - timedelta(days=hoje.weekday())
-    return inicio, inicio + timedelta(days=7)
+GPRINT_PERIODOS = ('Semana atual', 'Semana passada', 'Mês atual', 'Últimos 3 meses')
+
+
+def gprint_intervalo_periodo(periodo, hoje):
+    """Retorna início inclusivo e fim exclusivo."""
+    if periodo in ('Semana atual', 'Semana passada'):
+        inicio = hoje - timedelta(days=hoje.weekday())
+        if periodo == 'Semana passada':
+            inicio -= timedelta(days=7)
+        return inicio, inicio + timedelta(days=7)
+    inicio = hoje.replace(day=1)
+    if periodo == 'Últimos 3 meses':
+        for _ in range(2):
+            inicio = (inicio - timedelta(days=1)).replace(day=1)
+    elif periodo != 'Mês atual':
+        raise ValueError(periodo)
+    return inicio, hoje + timedelta(days=1)
 
 
 def gprint_identificar_cliente(*referencias):
@@ -10092,6 +10118,337 @@ def gprint_ranking_producao(dados, metrica='capas_mescladas'):
     return ranking
 
 
+def gprint_metricas_diarias(caminho, inicio, fim):
+    gprint_checar_banco_central(caminho)
+    with closing(sqlite3.connect(GPrintBancosAdministrativos._uri_banco(Path(caminho)),
+                                 uri=True, timeout=10)) as banco:
+        colunas = {r[1] for r in banco.execute('PRAGMA table_info(logs)')}
+        cliente = 'cliente' if 'cliente' in colunas else "''"
+        aceite = ' OR envio_ok = 1' if 'envio_ok' in colunas else ''
+        consulta = f"""
+            WITH base AS (
+                SELECT substr(data_hora,1,10) AS dia, lower(trim(usuario)) AS login,
+                       {gprint_tipo_historico_sql()} AS material, maquina, lote, pilha,
+                       arquivo, formato, {cliente} AS cliente, quantidade, modo, status
+                       {', envio_ok' if aceite else ''}
+                FROM logs WHERE data_hora >= ? AND data_hora < ?
+            )
+            SELECT MIN(dia), login, material, MAX(cliente), arquivo, lote, pilha,
+                   MAX(CASE WHEN quantidade > 0 THEN quantidade ELSE 0 END)
+            FROM base WHERE material='Capa' AND lower(trim(modo))='mesclagem'
+                AND status='Mesclagem OK'
+            GROUP BY login, material, maquina, lote, pilha, arquivo, formato
+            UNION ALL
+            SELECT dia, login, material, cliente, arquivo, lote, pilha, COUNT(*)
+            FROM base WHERE material='Miolo' AND (lower(trim(status))='enviado'{aceite})
+            GROUP BY dia, login, material, cliente, arquivo, lote, pilha
+        """
+        dados = {}
+        for dia, login, material, nome, arquivo, lote, pilha, qtd in banco.execute(
+                consulta, (inicio.isoformat(), fim.isoformat())):
+            cliente_final = (gprint_identificar_cliente(nome) or str(nome or '').strip()
+                             or gprint_identificar_cliente(arquivo, lote, pilha) or 'Não identificado')
+            chave = (date.fromisoformat(dia), login or '(sem usuário)', cliente_final.upper(), material)
+            dados[chave] = dados.get(chave, 0) + qtd
+        return dados
+
+
+class GPrintMetricasTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, padding=16)
+        self.caminho = app.log_db_path
+        self.estilo = app.style
+        self.dados = {}
+        self.pronto = False
+        self.resposta = queue.Queue()
+        filtros = ttk.Frame(self)
+        filtros.pack(side='left', anchor='n', padx=(0, 18))
+        painel = ttk.Frame(self)
+        painel.pack(side='left', fill='both', expand=True)
+        def seletor(rotulo, valores, padrao, largura):
+            bloco = ttk.Frame(filtros)
+            bloco.pack(fill='x', pady=(0, 10))
+            ttk.Label(bloco, text=rotulo).pack(anchor='w')
+            linha = ttk.Frame(bloco)
+            linha.pack(fill='x')
+            combo = ttk.Combobox(linha, values=valores, state='readonly', width=largura)
+            combo.set(padrao)
+            def mover(passo):
+                destino = max(0, min(len(combo['values']) - 1, combo.current() + passo))
+                combo.current(destino)
+                self.desenhar()
+
+            ttk.Button(linha, text='‹', width=2, command=lambda: mover(-1)).pack(side='left')
+            ttk.Button(linha, text='›', width=2, command=lambda: mover(1)).pack(side='right')
+            combo.pack(side='left', fill='x', expand=True, padx=4)
+            combo.bind('<<ComboboxSelected>>', self.desenhar)
+            return combo
+        self.usuario = seletor('Usuário', ('Todos',), 'Todos', 16)
+        self.cliente = seletor('Cliente', ('Todos',), 'Todos', 16)
+        self.tipo = seletor('Produção', ('Todos', 'Capa', 'Miolo'), 'Todos', 12)
+        ttk.Label(filtros, text='Período').pack(anchor='w')
+        nav = ttk.Frame(filtros)
+        nav.pack(fill='x')
+        self.retroceder = ttk.Button(nav, text='‹', width=2, command=lambda: self._mover_periodo(1))
+        self.retroceder.pack(side='left')
+        self.periodo = ttk.Combobox(nav, state='readonly', width=22, values=(
+            'Semana atual', 'Semana passada', 'Semana retrasada', 'Mês atual',
+            'Mês passado', 'Últimos 3 meses', 'Últimos 6 meses', 'Último ano', 'Personalizado'))
+        self.periodo.current(0)
+        self.periodo.pack(side='left', fill='x', expand=True, padx=4)
+        self.avancar = ttk.Button(nav, text='›', width=2, command=lambda: self._mover_periodo(-1))
+        self.avancar.pack(side='right')
+        self.periodo.bind('<<ComboboxSelected>>', self._selecionar_periodo)
+        self.personalizado = ttk.Button(filtros, text='Personalizado', command=self._editar_periodo)
+        self.personalizado.pack(fill='x', pady=(8, 4))
+        self.atualizar = ttk.Button(filtros, text='Atualizar', command=self.carregar)
+        self.atualizar.pack(fill='x')
+        self.periodo_aplicado = self.periodo.get()
+        self.datas_personalizadas = None
+        self.grafico = tk.Canvas(painel, highlightthickness=0, height=230)
+        self.grafico.pack(fill='both', expand=True, pady=(12, 0))
+        barra = ttk.Scrollbar(painel, orient='horizontal', command=self.grafico.xview)
+        barra.pack(fill='x')
+        self.grafico.configure(xscrollcommand=barra.set)
+        self.grafico.bind('<Configure>', self.desenhar)
+        self.grafico.bind('<<ThemeChanged>>', self.desenhar)
+        modos = ttk.Frame(painel)
+        modos.pack(pady=(8, 0))
+        self.agrupamento = tk.StringVar(value='data')
+        for rotulo, valor in (('Dia', 'data'), ('Semana', 'semana'), ('Mês', 'mes')):
+            ttk.Radiobutton(modos, text=rotulo, value=valor, variable=self.agrupamento,
+                            command=self._alternar_agrupamento).pack(side='left', padx=6)
+        ttk.Label(filtros, text='TOTAL DO PERÍODO').pack(pady=(12, 0))
+        self.resumo = ttk.Label(filtros, font=('Segoe UI', 29, 'bold'))
+        self.resumo.pack()
+        self.detalhe = ttk.Label(filtros)
+        self.detalhe.pack()
+        self.legenda = ttk.Frame(filtros)
+        self.legenda.pack(pady=(8, 0))
+        self.series = [('Capa', '#e76517'), ('Miolo', '#2989cb')]
+        self.rotulos = []
+        for nome, cor in self.series:
+            ttk.Label(self.legenda, text='■', foreground=cor).pack(side='left')
+            rotulo = ttk.Label(self.legenda, text=nome)
+            rotulo.pack(side='left', padx=(3, 12))
+            self.rotulos.append(rotulo)
+        self.medias = ttk.Label(filtros, justify='center')
+        self.medias.pack(pady=(8, 0))
+        self.bind('<Map>', self._abrir)
+
+    def _abrir(self, evento):
+        if evento.widget is self and not self.pronto:
+            self.carregar()
+
+    def _mover_periodo(self, passo):
+        indice = self.periodo.current()
+        ultimo = len(self.periodo['values']) - 2
+        if indice == 0 and passo == -1:
+            self._editar_periodo()
+            return
+        # Ao sair de um período personalizado, retome a navegação pela semana atual.
+        destino = 0 if indice > ultimo else min(ultimo, indice + passo)
+        if destino != indice:
+            self.periodo.current(destino)
+            self.carregar()
+
+    def _selecionar_periodo(self, evento):
+        if self.periodo.get() == 'Personalizado':
+            self.periodo.set(self.periodo_aplicado)
+            self._editar_periodo()
+        else:
+            self.carregar()
+
+    def _editar_periodo(self):
+        janela = tk.Toplevel(self)
+        janela.withdraw()
+        janela.title('Período personalizado')
+        janela.transient(self.winfo_toplevel())
+        painel = ttk.Frame(janela, padding=16)
+        painel.pack(fill='both', expand=True)
+        campos = []
+        datas = self.datas_personalizadas or (self.inicio, self.fim - timedelta(days=1))
+        for titulo, dia in zip(('De (dd/mm/aaaa)', 'Até (dd/mm/aaaa)'), datas):
+            ttk.Label(painel, text=titulo).pack(anchor='w')
+            campo = ttk.Entry(painel)
+            campo.insert(0, dia.strftime('%d/%m/%Y'))
+            campo.pack(fill='x', pady=(0, 8))
+            campos.append(campo)
+
+        def aplicar():
+            try:
+                inicio, fim = (datetime.strptime(campo.get().strip(), '%d/%m/%Y').date() for campo in campos)
+                if inicio > fim or fim > date.today():
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning('Período personalizado',
+                    'Informe datas válidas, em ordem e até hoje.', parent=janela)
+                return
+            self.datas_personalizadas = inicio, fim
+            self.periodo.set('Personalizado')
+            janela.destroy()
+            self.carregar()
+        ttk.Button(painel, text='Aplicar', command=aplicar).pack(anchor='e')
+        janela.bind('<Return>', lambda evento: aplicar())
+        janela.bind('<Escape>', lambda evento: janela.destroy())
+        janela.update_idletasks()
+        largura, altura = janela.winfo_reqwidth(), janela.winfo_reqheight()
+        x = max(0, (janela.winfo_screenwidth() - largura) // 2)
+        y = max(0, (janela.winfo_screenheight() - altura) // 2)
+        janela.geometry(f'+{x}+{y}')
+        janela.deiconify()
+        janela.grab_set()
+        campos[0].focus_set()
+
+    def carregar(self):
+        if self.atualizar.instate(['disabled']):
+            return
+        self.atualizar.configure(state='disabled')
+        self.pronto = False
+        self.grafico.delete('all')
+        self.resumo.configure(text='Carregando métricas…')
+        self.detalhe.configure(text='')
+        self.medias.configure(text='')
+        self.hoje = date.today()
+        self.periodo.configure(state='disabled')
+        self.personalizado.configure(state='disabled')
+        self.retroceder.configure(state='disabled')
+        self.avancar.configure(state='disabled')
+        periodo = self.periodo_aplicado = self.periodo.get()
+        segunda = self.hoje - timedelta(days=self.hoje.weekday())
+        self.fim = self.hoje + timedelta(days=1)
+        if periodo == 'Personalizado':
+            self.inicio, ultimo = self.datas_personalizadas
+            self.fim = ultimo + timedelta(days=1)
+        elif periodo.startswith('Semana'):
+            semanas = ('Semana atual', 'Semana passada', 'Semana retrasada').index(periodo)
+            self.inicio = segunda - timedelta(weeks=semanas)
+            self.fim = self.inicio + timedelta(days=7)
+        else:
+            meses = {'Mês atual': 0, 'Mês passado': 1, 'Últimos 3 meses': 2,
+                     'Últimos 6 meses': 5, 'Último ano': 11}[periodo]
+            mes_atual = self.hoje.replace(day=1)
+            self.inicio = mes_atual
+            for _ in range(meses):
+                self.inicio = (self.inicio - timedelta(days=1)).replace(day=1)
+            if periodo == 'Mês passado':
+                self.fim = mes_atual
+        inicio, fim = self.inicio, min(self.fim, self.hoje + timedelta(days=1))
+        self.grafico.xview_moveto(0)
+
+        def consultar():
+            try:
+                dados = gprint_metricas_diarias(self.caminho, inicio, fim)
+            except Exception as erro:
+                logging.exception('Falha na consulta de métricas')
+                dados = erro
+            self.resposta.put(dados)
+        threading.Thread(target=consultar, daemon=True).start()
+        self.after(100, self._receber)
+
+    def _receber(self):
+        try:
+            dados = self.resposta.get_nowait()
+        except queue.Empty:
+            self.after(100, self._receber)
+            return
+        self.atualizar.configure(state='normal')
+        self.periodo.configure(state='readonly')
+        self.personalizado.configure(state='normal')
+        self.retroceder.configure(state='disabled' if self.periodo.get() == 'Último ano' else 'normal')
+        self.avancar.configure(state='normal')
+        if isinstance(dados, Exception):
+            self.resumo.configure(text='Falha ao carregar métricas')
+            self.detalhe.configure(text=str(dados))
+            return
+        self.dados = dados
+        for combo, indice in ((self.usuario, 1), (self.cliente, 2)):
+            valores = ['Todos', *sorted({k[indice] for k in dados}, key=str.casefold)]
+            combo.configure(values=valores)
+            if combo.get() not in valores:
+                combo.current(0)
+        self.pronto = True
+        self.desenhar()
+
+    def _alternar_agrupamento(self):
+        self.grafico.xview_moveto(0)
+        self.desenhar()
+
+    def desenhar(self, evento=None):
+        if not self.pronto:
+            return
+        inicio, fim = self.inicio, self.fim
+        modo = self.agrupamento.get()
+        dias = [inicio + timedelta(days=i) for i in range((fim-inicio).days)]
+        nomes = ('Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom')
+        if modo == 'semana':
+            rotulos = list(nomes)
+            por_dia = {dia: dia.weekday() for dia in dias}
+        elif modo == 'mes':
+            meses = list(dict.fromkeys(dia.replace(day=1) for dia in dias))
+            rotulos = [mes.strftime('%m/%Y') for mes in meses]
+            indices = {mes: indice for indice, mes in enumerate(meses)}
+            por_dia = {dia: indices[dia.replace(day=1)] for dia in dias}
+        else:
+            rotulos = [f'{nomes[dia.weekday()]}\n{dia:%d/%m}' for dia in dias]
+            por_dia = {dia: indice for indice, dia in enumerate(dias)}
+        valores = [[0, 0] for _ in rotulos]
+        usuario, cliente, tipo = self.usuario.get(), self.cliente.get(), self.tipo.get()
+        domingos_trabalhados = set()
+        for (dia, operador, origem, material), qtd in self.dados.items():
+            if (inicio <= dia < fim and usuario in ('Todos', operador)
+                    and cliente in ('Todos', origem) and tipo in ('Todos', material)):
+                if dia.weekday() == 6 and qtd > 0:
+                    domingos_trabalhados.add(dia)
+                valores[por_dia[dia]][int(material == 'Miolo')] += qtd
+        def numero(n):
+            return f'{n:,}'.replace(',', '.')
+        self.resumo.configure(text=numero(sum(map(sum, valores))))
+        self.detalhe.configure(text=f'{inicio:%d/%m/%Y} a {fim-timedelta(days=1):%d/%m/%Y}')
+        for k, (nome, _) in enumerate(self.series):
+            self.rotulos[k].configure(text=f'{nome}  {numero(sum(v[k] for v in valores))}')
+        dias_decorridos = (min(fim, self.hoje + timedelta(days=1)) - inicio).days
+        dias_media = sum(
+            (inicio + timedelta(days=offset)).weekday() != 6
+            for offset in range(dias_decorridos)
+        ) + len(domingos_trabalhados)
+        linhas = []
+        for indice, (nome, _) in enumerate(self.series):
+            if tipo in ('Todos', nome):
+                total = sum(v[indice] for v in valores)
+                media = f'{total / dias_media:,.1f}'.translate(str.maketrans(',.', '.,')) if dias_media else '—'
+                linhas.append(f'Média diária · {nome}  {media}')
+        self.medias.configure(text='\n'.join(linhas))
+        c = self.grafico
+        cores = self.estilo.colors
+        c.configure(background=cores.bg)
+        c.delete('all')
+        largura, altura = c.winfo_width(), c.winfo_height()
+        if largura < 100 or altura < 100:
+            return
+        base, topo = altura-48, 27
+        direita = max(largura-56, 8 + len(valores)*54)
+        c.configure(scrollregion=(0, 0, direita+56, altura))
+        passo = (direita-8)/len(valores)
+        escala = max(4, max(map(max, valores)))
+        for n in range(5):
+            y = base-(base-topo)*n/4
+            c.create_line(8, y, direita, y, fill=cores.secondary, dash=(2, 5))
+            c.create_text(direita+4, y, anchor='w', text=numero(round(escala*n/4)), fill=cores.fg)
+        for i, (rotulo, partes) in enumerate(zip(rotulos, valores)):
+            x = 8 + (i+.5)*passo
+            raio = min(29, passo*.3)
+            for indice, (qtd, (_, cor)) in enumerate(zip(partes, self.series)):
+                esquerda = x + (indice-1)*raio
+                acima = base - (base-topo)*qtd/escala
+                if qtd:
+                    c.create_rectangle(esquerda, acima, esquerda+raio, base, fill=cor, outline='')
+                if (modo != 'data' or dias[i] <= self.hoje) and (qtd or tipo in ('Todos', self.series[indice][0])):
+                    c.create_text(esquerda+raio/2, acima-9, text=numero(qtd),
+                                  fill=cor, font=('Segoe UI', 8))
+            c.create_text(x, base+21, text=rotulo, fill=cores.fg)
+
+
 class GPrintPerfilTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=(8, 6))
@@ -10132,6 +10489,10 @@ class GPrintPerfilTab(ttk.Frame):
 
         controle = ttk.Frame(visao)
         controle.grid(row=1, column=0, sticky='ew', pady=(12, 8))
+        self.filtro_periodo = ttk.Combobox(controle, state='readonly', width=16, values=GPRINT_PERIODOS)
+        self.filtro_periodo.current(0)
+        self.filtro_periodo.pack(side='left', padx=(0, 8))
+        self.filtro_periodo.bind('<<ComboboxSelected>>', self.consultar)
         self.periodo = tk.StringVar()
         ttk.Label(controle, textvariable=self.periodo, font=('Segoe UI', 12, 'bold')).pack(side='left')
         self.carregar_btn = ttk.Button(controle, text='Carregar', command=self.consultar, bootstyle='primary')
@@ -10148,7 +10509,7 @@ class GPrintPerfilTab(ttk.Frame):
         ttk.Label(controle, text='Produção').pack(side='right')
         self.maquina_filtro.bind('<<ComboboxSelected>>', self.consultar)
         self.categoria_filtro.bind('<<ComboboxSelected>>', self.consultar)
-        self._mostrar_periodo(*gprint_semana_perfil(date.today()))
+        self._mostrar_periodo(*gprint_intervalo_periodo(self.filtro_periodo.get(), date.today()))
 
         cartoes = ttk.Frame(visao)
         cartoes.grid(row=2, column=0, sticky='ew', pady=(0, 10))
@@ -10167,7 +10528,7 @@ class GPrintPerfilTab(ttk.Frame):
                 rotulo.bind('<Configure>', lambda e: e.widget.configure(wraplength=e.width))
             self.indicadores.append(valor)
 
-        painel = ttk.LabelFrame(visao, text='Ranking da semana', padding=8)
+        painel = ttk.LabelFrame(visao, text='Ranking do período', padding=8)
         painel.grid(row=3, column=0, sticky='nsew')
         painel.columnconfigure(0, weight=1)
         painel.rowconfigure(0, weight=1)
@@ -10188,7 +10549,7 @@ class GPrintPerfilTab(ttk.Frame):
         barra.grid(row=0, column=1, sticky='ns')
         self.tabela.configure(yscrollcommand=barra.set)
 
-        self.estado = tk.StringVar(value='Clique em Carregar para consultar a semana.')
+        self.estado = tk.StringVar(value='Clique em Carregar para consultar o período.')
         aviso = ttk.Label(visao, textvariable=self.estado, justify='left')
         aviso.grid(row=4, column=0, sticky='ew', pady=(8, 0))
         aviso.bind('<Configure>', lambda evento: aviso.configure(wraplength=evento.width))
@@ -10207,7 +10568,7 @@ class GPrintPerfilTab(ttk.Frame):
         self.sessao_texto.set(f'Sessão iniciada em {inicio}\nSaída programada · {saida}')
 
     def _mostrar_periodo(self, inicio, fim):
-        self.periodo.set(f'Semana atual  ·  {inicio:%d/%m} a {fim - timedelta(days=1):%d/%m}')
+        self.periodo.set(f'{inicio:%d/%m} a {fim - timedelta(days=1):%d/%m}')
 
     def consultar(self, _event=None):
         if self._consultando or not self.app.permitir_trabalho():
@@ -10217,7 +10578,8 @@ class GPrintPerfilTab(ttk.Frame):
         self.carregar_btn.configure(state='disabled')
         self.maquina_filtro.configure(state='disabled')
         self.categoria_filtro.configure(state='disabled')
-        self.estado.set('Carregando os números da semana…')
+        self.filtro_periodo.configure(state='disabled')
+        self.estado.set('Carregando os números do período…')
         self.tabela.delete(*self.tabela.get_children())
         for indicador in self.indicadores:
             indicador.set('—')
@@ -10225,7 +10587,7 @@ class GPrintPerfilTab(ttk.Frame):
         caminho = self.app.log_db_path
         categoria = self.categoria_filtro.get()
         maquina = self.maquina_filtro.get()
-        inicio, fim = gprint_semana_perfil(date.today())
+        inicio, fim = gprint_intervalo_periodo(self.filtro_periodo.get(), date.today())
         self._mostrar_periodo(inicio, fim)
 
         def consultar_em_background():
@@ -10237,7 +10599,7 @@ class GPrintPerfilTab(ttk.Frame):
                     categoria=categoria, filtro_maquina=maquina, opcoes_maquinas=opcoes,
                     incluir_anteriores=True, destaques=destaques)
             except (GPrintBancoIndisponivel, OSError, sqlite3.Error, ValueError):
-                logging.exception('Não foi possível consultar a produção da semana.')
+                logging.exception('Não foi possível consultar a produção do período.')
                 self._resposta.put(None)
                 return
             self._resposta.put((perfis, dados, opcoes, categoria, maquina, destaques))
@@ -10255,6 +10617,7 @@ class GPrintPerfilTab(ttk.Frame):
         self.carregar_btn.configure(state='normal')
         self.maquina_filtro.configure(state='readonly')
         self.categoria_filtro.configure(state='readonly')
+        self.filtro_periodo.configure(state='readonly')
         if resultado is None:
             self.estado.set('Consulta indisponível. Verifique a rede e clique em Carregar novamente.')
             return
@@ -10395,6 +10758,13 @@ class HistoricoTab(ttk.Frame):
         acoes = ttk.Frame(filtros)
         acoes.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         self.usar_data = tk.BooleanVar(value=True)
+        ttk.Label(acoes, text="Período").pack(side=tk.LEFT, padx=(0, 4))
+        self.filtro_periodo = ttk.Combobox(acoes, state='readonly', width=17,
+                                           values=(*GPRINT_PERIODOS, 'Personalizado'))
+        self.filtro_periodo.set('Personalizado')
+        self.filtro_periodo.pack(side=tk.LEFT, padx=(0, 10))
+        self.filtro_periodo.bind('<<ComboboxSelected>>', self._aplicar_periodo)
+
         ttk.Checkbutton(acoes, text="Filtrar por data", variable=self.usar_data).pack(side=tk.LEFT)
         self.btn_buscar = ttk.Button(acoes, text="Buscar", command=self.buscar, bootstyle="primary")
         self.btn_buscar.pack(side=tk.RIGHT)
@@ -10467,6 +10837,19 @@ class HistoricoTab(ttk.Frame):
         self.usuario_combo.configure(values=tuple(self._opcoes_usuarios))
         self.usuario_combo.set(next((rotulo for rotulo, login in self._opcoes_usuarios.items()
                                      if login == anterior), 'Todos'))
+
+    def _aplicar_periodo(self, evento=None):
+        personalizado = self.filtro_periodo.get() == 'Personalizado'
+        self.usar_data.set(True)
+        if not personalizado:
+            inicio, fim = gprint_intervalo_periodo(self.filtro_periodo.get(), date.today())
+        for campo, limite in ((self.data_inicio, 'inicio'), (self.data_fim, 'fim')):
+            campo.configure(state='normal')
+            if not personalizado:
+                valor = inicio if limite == 'inicio' else fim - timedelta(days=1)
+                campo.delete(0, tk.END)
+                campo.insert(0, valor.strftime('%d/%m/%Y'))
+                campo.configure(state='readonly')
 
     def _montar_filtro(self):
         """Cria cláusula WHERE/parametros a partir dos controles, sem acessar o BD."""
@@ -10705,6 +11088,8 @@ class HistoricoTab(ttk.Frame):
                                  (" Histórico LOCAL." if origem == 'local' else " Histórico CENTRAL."))
 
     def limpar_filtros(self):
+        self.filtro_periodo.set("Personalizado")
+        self._aplicar_periodo()
         self.data_inicio.delete(0, tk.END)
         self.data_inicio.insert(0, (datetime.now() - timedelta(days=30)).strftime("%d/%m/%Y"))
         self.data_fim.delete(0, tk.END)
@@ -10778,6 +11163,8 @@ class HistoricoTab(ttk.Frame):
         messagebox.showinfo('GPrint - Detalhes do registro', mensagem, parent=self)
 
 if __name__ == "__main__":
+    # O executavel filho precisa resolver as funcoes do pool antes de abrir a interface.
+    multiprocessing.freeze_support()
     
     logging.basicConfig(
         filename='processamento_capas.log',
