@@ -24,7 +24,7 @@ from ttkbootstrap.style import Style
 from tkinterdnd2 import DND_FILES, TkinterDnD
 from datetime import datetime, timedelta, date
 from typing import List
-import fitz  
+import pymupdf as fitz
 from pikepdf import Pdf, Rectangle
 from reportlab.lib.pagesizes import A3, A4
 from reportlab.pdfgen import canvas
@@ -7739,7 +7739,6 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from datetime import datetime
 
-import fitz  # PyMuPDF
 from PIL import Image, ImageOps
 import openpyxl
 def gprint_validar_destino_refazer(equipamentos, filas_por_equipamento, nome_maquina, nome_fila, tipo):
@@ -8256,17 +8255,33 @@ class RefazerTab(ttk.Frame):
             return 'grampo'
         if tipo == '1up':
             return 'um_na_folha'
+        if tipo == '2up':
+            return 'dois_na_folha'
         raise ValueError(f'Tipo de montagem do Refazer desconhecido: {tipo}')
+
+    @classmethod
+    def _dimensoes_miolo_refazer(cls, fila, montagem):
+        if not fila:
+            return cls.LARGURA_PT, cls.ALTURA_PT
+        dimensoes = re.search(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)(?![\d.,])', fila)
+        if not dimensoes:
+            raise ValueError(f'A fila {fila} não informa o formato da folha (ex.: 24X33).')
+        menor, maior = sorted(float(valor.replace(',', '.')) for valor in dimensoes.groups())
+        if menor <= 0:
+            raise ValueError(f'Formato de folha inválido na fila {fila}.')
+        largura, altura = (menor, maior) if montagem == '1up' else (maior, menor)
+        return largura * cls.CM_TO_PT, altura * cls.CM_TO_PT
 
     @gprint_pdf_local
     def montar_pdf(self, entrada, saida, tipo, quantidade=1, lote='', nome_original=None,
-                   sangria_mm=None):
+                   sangria_mm=None, fila_lpr=''):
         """Reutiliza montagem, marcas e identificação da aba Miolo.
 
         A cópia de entrada mantém a identificação original mesmo após redução.
         A quantidade escolhe o layout.
         """
         modo = self._modo_miolo_refazer(tipo, quantidade)
+        largura, altura = self._dimensoes_miolo_refazer(fila_lpr, tipo)
         montadores = {
             'Corta_empilha': Corta_empilha,
             'dois_na_folha': dois_na_folha,
@@ -8289,7 +8304,7 @@ class RefazerTab(ttk.Frame):
             # para respeitar o setor escolhido e evitar uma segunda redução.
             opcoes = {'comprimir_entrada': False} if modo == 'Corta_empilha' else {}
             resultado = montadores[modo](
-                entrada_identificada, saida, self.LARGURA_PT, self.ALTURA_PT,
+                entrada_identificada, saida, largura, altura,
                 sangria_mm=sangria_mm, add_marcas=True, **opcoes)
             if resultado is False or not os.path.isfile(saida) or os.path.getsize(saida) == 0:
                 raise RuntimeError('A montagem do miolo não gerou um PDF válido.')
@@ -8670,13 +8685,14 @@ class RefazerTab(ttk.Frame):
         edit_container.rowconfigure(0, weight=1)
         edit_container.columnconfigure(0, weight=1)
 
-        colunas = ('Nome', 'Código', 'Quantidade', 'Setor', 'Máquina', 'Fila LPR', 'Cliente', 'Lote', 'Tipo')
+        colunas = ('Nome', 'Código', 'Quantidade', 'Setor', 'Máquina', 'Fila LPR', 'Cliente', 'Lote', 'Tipo', 'Montagem')
         self.tree_edicao = ttk.Treeview(
             edit_container, columns=colunas, show='headings', selectmode='extended',
-            displaycolumns=('Cliente', 'Lote', 'Tipo', 'Nome', 'Quantidade', 'Setor', 'Máquina', 'Fila LPR', 'Código'))
+            displaycolumns=('Cliente', 'Lote', 'Tipo', 'Nome', 'Quantidade', 'Montagem', 'Setor', 'Máquina', 'Fila LPR', 'Código'))
         for coluna, titulo, largura, ancora in (
             ('Cliente', 'Cliente', 125, 'w'), ('Lote', 'Lote', 145, 'w'), ('Tipo', 'Tipo', 55, 'center'),
             ('Nome', 'Arquivo', 235, 'w'), ('Quantidade', 'Qtd.', 55, 'center'), ('Setor', 'Setor', 150, 'w'),
+            ('Montagem', 'Montagem', 115, 'w'),
             ('Máquina', 'Máquina', 115, 'w'), ('Fila LPR', 'Fila LPR', 180, 'w'), ('Código', 'Código', 75, 'center'),
         ):
             self.tree_edicao.heading(coluna, text=titulo)
@@ -8709,6 +8725,8 @@ class RefazerTab(ttk.Frame):
         ttk.Label(controles, text='Fila:').pack(side='left', padx=(7, 2))
         self.cb_fila_refazer = ttk.Combobox(controles, width=18, values=[], state='readonly')
         self.cb_fila_refazer.pack(side='left', padx=3)
+        self._ajustar_altura_edicao()
+        self.tree_edicao.bind('<<ThemeChanged>>', self._ajustar_altura_edicao, add='+')
 
         self.btn_aplicar_sel = ttk.Button(controles, text="Aplicar seleção",
                                         bootstyle=SECONDARY, command=self.aplicar_nos_selecionados)
@@ -9265,7 +9283,9 @@ class RefazerTab(ttk.Frame):
                 '' if self.enviar_refazer_var.get() else self.MAQUINAS_REF[0])
             setor = next(iter(self._setores_refazer), '')
             linha_id = self.tree_edicao.insert('', 'end', values=(
-                nome, codigo, '1', setor, maquina, '', cliente, lote, tipo))
+                nome, codigo, '1', setor, maquina, '', cliente, lote, tipo,
+                ('Grampo' if re.search(r'grampo|grampeado', str(item.get('acabamento') or ''), re.I)
+                 else 'Brochura') if tipo == 'MIOLO' else '—'))
             self._fila_refazer[linha_id] = dict(
                 item, chave=chave, cliente=cliente, lote=lote, pasta_lote=pasta_lote,
                 arquivo_relacionado=relacionadas)
@@ -9375,6 +9395,17 @@ class RefazerTab(ttk.Frame):
             except tk.TclError:
                 pass
 
+    def _ajustar_altura_edicao(self, _evento=None):
+        altura = max(combo.winfo_reqheight()
+                     for combo in (self.cb_setor, self.cb_maquina, self.cb_fila_refazer)) + 4
+        estilo = 'RefazerEdicao.Treeview'
+        # Alterar o estilo dispara ThemeChanged. Grave só se a altura mudou.
+        atual = self.tk.call('ttk::style', 'configure', estilo, '-rowheight')
+        if str(atual) != str(altura):
+            self.tk.call('ttk::style', 'configure', estilo, '-rowheight', altura)
+        if self.tree_edicao.cget('style') != estilo:
+            self.tree_edicao.configure(style=estilo)
+
     def edicao_inline(self, event):
         if event.state & 0x0005:  # Shift ou Ctrl para selecionar várias linhas.
             return
@@ -9393,7 +9424,7 @@ class RefazerTab(ttk.Frame):
             indice = self.tree_edicao['columns'].index(coluna_id)
         except (ValueError, IndexError):
             return
-        if indice not in (2, 3, 4, 5):
+        if indice not in (2, 3, 4, 5, 9) or (indice == 9 and self._tipo_linha_refazer(iid) != 'MIOLO'):
             return
 
         # Ao abrir outro editor, consolida o anterior ANTES de criar o novo.
@@ -9411,7 +9442,9 @@ class RefazerTab(ttk.Frame):
         if indice == 2:
             widget = tk.Entry(self.tree_edicao, justify='center', font=('Arial', 10, 'bold'))
         else:
-            if indice == 3:
+            if indice == 9:
+                opcoes = ('Brochura', 'Grampo', '1 na folha', '2 na folha')
+            elif indice == 3:
                 opcoes = list(self._setores_refazer)
             elif indice == 4:
                 tipo = self._tipo_linha_refazer(iid)
@@ -9427,7 +9460,7 @@ class RefazerTab(ttk.Frame):
                     return
             widget = ttk.Combobox(self.tree_edicao, values=opcoes, state='readonly')
 
-        widget.place(x=x, y=y, width=largura, height=altura)
+        widget.place(x=x, y=y+1, width=largura, height=altura-2)
         if indice == 2:
             widget.insert(0, valores[indice])
         else:
@@ -9615,8 +9648,8 @@ class RefazerTab(ttk.Frame):
                 miolos_info.append((
                     destino,
                     os.path.splitext(nome)[0],
-                    item_original.get("acabamento"),
-                    item_original.get("formato_miolo"),
+                    valores[9],
+                    str(valores[5]),
                     tratamento,
                     destino_impressao,
                     registro_id,
@@ -9680,60 +9713,38 @@ class RefazerTab(ttk.Frame):
         if total_miolos > 0:
             progresso(0, total_miolos, f"Miolos: 0/{total_miolos}")
 
-            for idx, (copia_dest, nome_base, acab, fmt_miolo, tratamento, destino_impressao, registro_id, quantidade, lote) in enumerate(miolos_info, start=1):
+            for idx, (copia_dest, nome_base, montagem, fila_lpr, tratamento, destino_impressao, registro_id, quantidade, lote) in enumerate(miolos_info, start=1):
                 progresso(idx - 1, total_miolos, f"Miolo {idx}/{total_miolos}: {nome_base}")
                 try:
                     arquivo_final_refazer = copia_dest
-                    tipo_montagem = None
-                    acab_upper = acab.upper() if acab else ""
-                    if "BROCHURA" in acab_upper:
-                        tipo_montagem = "brochura"
+                    tipo_montagem = {'Brochura': 'brochura', 'Grampo': 'grampo',
+                                     '1 na folha': '1up', '2 na folha': '2up'}[montagem]
 
-                    elif "GRAMPO" in acab_upper:
-                        tipo_montagem = "grampo"
-
-                    elif "GRAMPEADO" in acab_upper:
-                        tipo_montagem = "grampo"
-                    
-                    elif "WIREO" in acab_upper:
-                        tipo_montagem = "brochura"
-
-                    elif "CADERNO" in acab_upper:
-                        tipo_montagem = "brochura"    
-
-                    if tipo_montagem:
-                        if tratamento == "comprimir_miolo":
-                            nome_final = os.path.splitext(copia_dest)[0] + '_MONTADO_REDUZIDO.pdf'
-                            reduzido_temp = os.path.splitext(copia_dest)[0] + '_TEMP_RED.pdf'
-                            self.comprimir_pdf(copia_dest, reduzido_temp)
-                            self.montar_pdf(reduzido_temp, nome_final, tipo_montagem,
-                                            quantidade=quantidade, lote=lote, nome_original=nome_base + '.pdf',
-                                            sangria_mm=sangria_miolo)
-                            if os.path.exists(reduzido_temp): os.remove(reduzido_temp)
-                        elif tratamento == "curvas":
-                            nome_final = os.path.splitext(copia_dest)[0] + '_MONTADO_CURVAS.pdf'
-                            montado_temp = os.path.splitext(copia_dest)[0] + '_TEMP_MONT.pdf'
-                            self.montar_pdf(copia_dest, montado_temp, tipo_montagem,
-                                            quantidade=quantidade, lote=lote, nome_original=nome_base + '.pdf',
-                                            sangria_mm=sangria_miolo)
-                            self.converter_em_contornos(montado_temp, nome_final)
-                            if os.path.exists(montado_temp): os.remove(montado_temp)
-                        else:
-                            nome_final = os.path.splitext(copia_dest)[0] + '_MONTADO.pdf'
-                            self.montar_pdf(copia_dest, nome_final, tipo_montagem,
-                                            quantidade=quantidade, lote=lote, nome_original=nome_base + '.pdf',
-                                            sangria_mm=sangria_miolo)
-
-                        if os.path.exists(copia_dest):
-                            os.remove(copia_dest)
-                        arquivo_final_refazer = nome_final
+                    if tratamento == "comprimir_miolo":
+                        nome_final = os.path.splitext(copia_dest)[0] + '_MONTADO_REDUZIDO.pdf'
+                        reduzido_temp = os.path.splitext(copia_dest)[0] + '_TEMP_RED.pdf'
+                        self.comprimir_pdf(copia_dest, reduzido_temp)
+                        self.montar_pdf(reduzido_temp, nome_final, tipo_montagem,
+                                        quantidade=quantidade, lote=lote, nome_original=nome_base + '.pdf',
+                                        sangria_mm=sangria_miolo, fila_lpr=fila_lpr)
+                        if os.path.exists(reduzido_temp): os.remove(reduzido_temp)
+                    elif tratamento == "curvas":
+                        nome_final = os.path.splitext(copia_dest)[0] + '_MONTADO_CURVAS.pdf'
+                        montado_temp = os.path.splitext(copia_dest)[0] + '_TEMP_MONT.pdf'
+                        self.montar_pdf(copia_dest, montado_temp, tipo_montagem,
+                                        quantidade=quantidade, lote=lote, nome_original=nome_base + '.pdf',
+                                        sangria_mm=sangria_miolo, fila_lpr=fila_lpr)
+                        self.converter_em_contornos(montado_temp, nome_final)
+                        if os.path.exists(montado_temp): os.remove(montado_temp)
                     else:
-                        if tratamento == "curvas":
-                            nome_final = os.path.splitext(copia_dest)[0] + '_CURVAS.pdf'
-                            self.converter_em_contornos(copia_dest, nome_final)
-                            if os.path.exists(copia_dest): os.remove(copia_dest)
-                            arquivo_final_refazer = nome_final
-                        print(f"Miolo {nome_base}: sem tipo de montagem definido (acabamento: {acab}), mantido como cópia simples.")
+                        nome_final = os.path.splitext(copia_dest)[0] + '_MONTADO.pdf'
+                        self.montar_pdf(copia_dest, nome_final, tipo_montagem,
+                                        quantidade=quantidade, lote=lote, nome_original=nome_base + '.pdf',
+                                        sangria_mm=sangria_miolo, fila_lpr=fila_lpr)
+
+                    if os.path.exists(copia_dest):
+                        os.remove(copia_dest)
+                    arquivo_final_refazer = nome_final
                     self.repositorio_refazer.registrar(
                         id=registro_id, montagem_status='MONTADO',
                         pdf_resultado=arquivo_final_refazer)
@@ -10745,9 +10756,7 @@ class HistoricoTab(ttk.Frame):
         self.operacao_combo = seletor("Operação", ("Todas", "PDFs finais de capa", "Capas individuais",
                                         "Todos os eventos", "Montagem", "Mesclagem", "Envio LPR",
                                         "Falha LPR", "Salvo sem envio"), 2, 0)
-        self.status_combo = seletor("Status", ("Todos", "Montagem OK", "Mesclagem OK", "Mesclagem Erro", "Enviado",
-                                      "Falha no envio", "Timeout no envio", "Não enviado (manual)",
-                                      "Montagem Erro", "Salvo", "Falha ao salvar"), 2, 1)
+        self.cliente_entry = campo("Cliente", ttk.Entry(filtros, width=12), 2, 1)
         self.modo_combo = seletor("Modo", ("Todos", "mesclagem", "capa_marcacao", "envio",
                                     "refazer_capa", "refazer_miolo", "dois_na_folha",
                                     "dois_na_folha_rotacionado", "grampo", "Corta_empilha",
@@ -10907,10 +10916,10 @@ class HistoricoTab(ttk.Frame):
         if usuario:
             filtros.append("usuario = ? COLLATE NOCASE")
             params.append(usuario)
-        status = self.status_combo.get().strip()
-        if status and status != "Todos":
-            filtros.append("status = ?")
-            params.append(status)
+        cliente = self.cliente_entry.get().strip()
+        if cliente:
+            filtros.append("instr(gprint_cliente_historico({cliente_coluna}, arquivo, lote, pilha), ?) > 0")
+            params.append(cliente.casefold())
         modo = self.modo_combo.get().strip()
         if modo and modo != "Todos":
             filtros.append("modo = ?")
@@ -10936,7 +10945,7 @@ class HistoricoTab(ttk.Frame):
         agrupar = operacao == "PDFs finais de capa" or (
             operacao == "Todas" and self.tipo_combo.get() == "Capa"
             and bool(self.lote_entry.get().strip()) and not self.arquivo_entry.get().strip()
-            and self.status_combo.get() == "Todos" and self.modo_combo.get() == "Todos")
+            and self.modo_combo.get() == "Todos")
         self.btn_buscar.configure(state='disabled')
         self.btn_limpar.configure(state='disabled')
         self.lbl_estado.configure(text="Consultando o histórico…")
@@ -10965,6 +10974,13 @@ class HistoricoTab(ttk.Frame):
             conn = sqlite3.connect(caminho, timeout=15)
             conn.create_function('gprint_pilha_capa', 1, gprint_pilha_capa)
             conn.create_function('gprint_numero_lote', 2, gprint_numero_lote)
+            if '{cliente_coluna}' in where:
+                colunas = {coluna[1] for coluna in conn.execute('PRAGMA table_info(logs)')}
+                where = where.replace('{cliente_coluna}', 'cliente' if 'cliente' in colunas else "''")
+                conn.create_function('gprint_cliente_historico', 4,
+                    lambda cliente, arquivo, lote, pilha: (
+                        str(cliente or '').strip() or gprint_identificar_cliente(arquivo, lote, pilha)
+                    ).casefold())
             conn.execute('BEGIN')
             cursor = conn.cursor()
             campos = ("data_hora, lote, pilha, arquivo, maquina, ip, formato, modo, "
@@ -11095,12 +11111,12 @@ class HistoricoTab(ttk.Frame):
         self.data_fim.delete(0, tk.END)
         self.data_fim.insert(0, datetime.now().strftime("%d/%m/%Y"))
         self.usar_data.set(True)
-        for entry in (self.lote_entry, self.pilha_entry, self.arquivo_entry):
+        for entry in (self.lote_entry, self.pilha_entry, self.arquivo_entry, self.cliente_entry):
             entry.delete(0, tk.END)
         usuario = self._usuario_padrao()
         for combo, valor in ((self.tipo_combo, 'Todos'), (self.operacao_combo, 'Todas'),
                              (self.maquina_combo, 'Todas'), (self.usuario_combo, usuario),
-                             (self.status_combo, 'Todos'), (self.modo_combo, 'Todos')):
+                             (self.modo_combo, 'Todos')):
             combo.set(valor)
         self.limite_combo.set('500')
         self.tree.delete(*self.tree.get_children())
