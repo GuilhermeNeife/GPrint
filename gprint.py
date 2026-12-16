@@ -6204,6 +6204,13 @@ class Application:
             self.aba_preimpressao = ttk.Frame(self.notebook)
             self.notebook.add(self.aba_preimpressao, text="Pré-Impressão")
 
+            def abrir_montador(evento):
+                if evento.widget is self.aba_preimpressao:
+                    self.aba_preimpressao.unbind('<Map>', vinculo_montador)
+                    gprint_montagem_individual(self.aba_preimpressao, self)
+
+            vinculo_montador = self.aba_preimpressao.bind('<Map>', abrir_montador, add='+')
+
         if self.conta.admin:
             self.notebook.add(GPrintMetricasTab(self.notebook, self), text="Métricas")
         self.aba_perfil = GPrintPerfilTab(self.notebook, self)
@@ -7993,6 +8000,3931 @@ def gprint_clientes_das_pastas(pastas):
         rotulos.add(rotulo.casefold())
         destinos[rotulo] = (caminho, modo)
     return destinos, avisos
+
+
+def gprint_montagem_individual(aba_montagem, app):
+    root = app.root
+    import sys
+    import time
+    from contextlib import ExitStack, contextmanager
+    from dataclasses import asdict
+    from datetime import date
+    import pymupdf as fitz
+    import os
+    import glob
+    import math
+    import shutil
+    import subprocess
+    import tempfile
+    import re
+    import json
+    import unicodedata
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox, colorchooser
+    from dataclasses import dataclass, replace
+    from contextlib import nullcontext
+
+    try:
+        from tkinterdnd2 import DND_FILES, TkinterDnD
+    except ImportError:
+        DND_FILES = None
+        TkinterDnD = None
+    MM = 2.8355
+    PT_POR_MM = 72 / 25.4
+    LIMITES_CORTE = {"traco_var": (1, 3, 1), "recuo_var": (0, 3, 0.5), "espessura_var": (0.25, 1, 0.25)}
+    MARGEM_BRANCA_AUTO_PADRAO_MM = 5.0
+    FORMATOS_CAPA_GRANDES = {"32x60": (600, 320), "32x66": (660, 320)}
+    PAPER_SIZES = {
+        "A4": (210, 297),
+        "A3": (297, 420),
+        "A5": (148, 210),
+        "22x32": (320, 220),
+        "24x32": (320, 240),
+        "24x33": (330, 240),
+        "25x36": (360, 250),
+        "32x45": (450, 320),
+        **FORMATOS_CAPA_GRANDES,
+    }
+
+    FORMATO_AMOSTRA_PADRAO = "14×21"
+    FORMATOS_AMOSTRA = {
+        "11×16": (110, 160),
+        "14×21": (140, 210),
+        "16×23": (160, 230),
+        "14×24": (140, 240),
+        **{nome: PAPER_SIZES[nome] for nome in ("A4", "A5", "A3")},
+        "Cartão 90×50": (90, 50),
+    }
+
+    EXTENSOES_FOTO = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
+    EXTENSOES_ENTRADA = (".pdf", *EXTENSOES_FOTO)
+    FILTROS_ENTRADA = [
+        ("PDF e imagens", tuple("*" + ext for ext in EXTENSOES_ENTRADA)),
+        ("Imagens", tuple("*" + ext for ext in EXTENSOES_FOTO)),
+        ("PDF", "*.pdf"),
+    ]
+
+
+    def abrir_documento_entrada(caminho):
+        if os.path.splitext(caminho)[1].lower() not in EXTENSOES_FOTO:
+            return fitz.open(caminho)
+        with fitz.open(caminho) as imagem:
+            return fitz.open("pdf", imagem.convert_to_pdf())
+
+
+    def inserir_recorte_pdf_espelhado(origem, saida, recorte, destino, rotate=0,
+                                      flip_horizontal=False, flip_vertical=False):
+        """Copia conteúdo PDF vetorial e reflete a matriz, sem rasterizar as cores."""
+        primeiro_novo = saida.parent.xref_length()
+        saida.show_pdf_page(
+            destino,
+            origem.parent,
+            origem.number,
+            clip=recorte,
+            rotate=rotate % 360,
+            overlay=True,
+        )
+
+        novos = [
+            item for item in saida.get_xobjects()
+            if len(item) >= 4 and item[2] == 0 and item[0] >= primeiro_novo
+        ]
+        if not novos:
+            raise RuntimeError("Não foi possível localizar o recorte vetorial da sangria.")
+
+        xref = novos[-1][0]
+        tipo, matriz_txt = saida.parent.xref_get_key(xref, "Matrix")
+        numeros = [float(n) for n in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", matriz_txt)]
+        if tipo != "array" or len(numeros) != 6:
+            raise RuntimeError("A matriz do recorte vetorial está em formato inesperado.")
+
+        a, b, c, d, e, f = numeros
+        if flip_horizontal:
+            # Reflexão no eixo vertical central do retângulo de destino.
+            a, c, e = -a, -c, destino.x0 + destino.x1 - e
+        if flip_vertical:
+            # Reflexão no eixo horizontal central; converte Y da página para PDF.
+            b, d, f = -b, -d, 2 * saida.rect.height - destino.y0 - destino.y1 - f
+
+        matriz = "[{} {} {} {} {} {}]".format(*(f"{v:.10g}" for v in (a, b, c, d, e, f)))
+        saida.parent.xref_set_key(xref, "Matrix", matriz)
+
+
+
+    def sufixo_montagem(montagem):
+        """Gera um sufixo simples e seguro a partir do nome da montagem."""
+        texto = unicodedata.normalize("NFKD", montagem).encode("ascii", "ignore").decode("ascii")
+        return re.sub(r"[^a-zA-Z0-9]+", "_", texto).strip("_").lower()
+
+
+    def adicionar_identificacao_gprint(pendentes, page, destino, texto, rotacao=0):
+        """Agenda a identificação para ser desenhada acima da sangria."""
+        if not texto:
+            return
+
+        pendentes.append(
+            (page.number, (destino.x0, destino.y0, destino.x1, destino.y1), texto, rotacao)
+        )
+
+
+    def desenhar_identificacao_gprint(page, destino, texto, rotacao=0):
+        """Desenha a identificação pequena junto à arte, no topo da pilha."""
+
+        altura_texto = 4 * MM
+        offset_pt = 0.5 * MM
+        margem_min = 0.5 * MM
+
+        if rotacao == 180:
+            y0 = destino.y1 + offset_pt
+            y1 = y0 + altura_texto
+            if y1 > page.rect.height - margem_min:
+                y1 = page.rect.height - margem_min
+                y0 = y1 - altura_texto
+        else:
+            y1 = destino.y0 - offset_pt
+            y0 = y1 - altura_texto
+            if y0 < margem_min:
+                y0 = margem_min
+                y1 = y0 + altura_texto
+
+        rect = fitz.Rect(destino.x0, y0, destino.x1, y1)
+        page.insert_textbox(
+            rect,
+            texto,
+            fontsize=5,
+            fontname="helv",
+            align=fitz.TEXT_ALIGN_CENTER,
+            rotate=rotacao,
+            overlay=True,
+        )
+
+
+    @dataclass(frozen=True)
+    class MarcaDagua:
+        texto: str
+        tamanho: float
+        horizontal: str
+        vertical: str
+        cor: tuple = (0, 0, 0)
+
+
+    def desenhar_marca_personalizada(page, destino, marca, rotacao, recuo=PT_POR_MM):
+        arte = destino & page.rect
+        horizontal = ("Esquerda", "Centro", "Direita").index(marca.horizontal)
+        vertical = ("Topo", "Meio", "Base").index(marca.vertical)
+        if rotacao == 180:
+            horizontal, vertical = 2 - horizontal, 2 - vertical
+
+        fonte = fitz.Font("helv")
+        medidor = fitz.TextWriter(page.rect)
+        limites, fim_texto = medidor.append(fitz.Point(0, 0), marca.texto, font=fonte, fontsize=marca.tamanho)
+        girar = fitz.Matrix(rotacao)
+        limites = fitz.Rect(min(0, limites.x0), limites.y0, fim_texto.x, limites.y1) * girar
+        altura_disponivel = arte.height - 2 * recuo
+        largura_disponivel = arte.width - 2 * recuo
+        if limites.height > altura_disponivel or limites.width > largura_disponivel:
+            raise ValueError("A marca d’água personalizada não cabe na arte. Reduza o texto ou o tamanho da fonte.")
+
+        x = arte.x0 + recuo + (largura_disponivel - limites.width) * horizontal / 2
+        y = arte.y0 + recuo + (altura_disponivel - limites.height) * vertical / 2
+        origem = fitz.Point(x - limites.x0, y - limites.y0)
+        texto_pdf = fitz.TextWriter(page.rect)
+        texto_pdf.append(origem, marca.texto, font=fonte, fontsize=marca.tamanho)
+        texto_pdf.write_text(page, morph=(origem, girar), color=marca.cor, overlay=True)
+
+
+    def aplicar_identificacoes_gprint(doc_saida, pendentes, personalizada=None):
+        """Desenha as identificações após sangrias e marcas de corte."""
+        for numero_pagina, coordenadas, texto, rotacao in pendentes:
+            if 0 <= numero_pagina < len(doc_saida):
+                pagina = doc_saida[numero_pagina]
+                destino = fitz.Rect(coordenadas)
+                if personalizada is None:
+                    desenhar_identificacao_gprint(pagina, destino, texto, rotacao=rotacao)
+                else:
+                    desenhar_marca_personalizada(pagina, destino, personalizada, rotacao)
+
+
+    def localizar_ghostscript():
+        """Localiza Ghostscript no PATH ou em pastas comuns do Windows."""
+        for nome in ("gswin64c", "gswin32c", "gs"):
+            encontrado = shutil.which(nome)
+            if encontrado:
+                return encontrado
+
+        candidatos = [r"C:\Ghostscript\gswin64c.exe"]
+        for pasta in (r"C:\Program Files\gs", r"C:\Program Files (x86)\gs"):
+            candidatos.extend(glob.glob(os.path.join(pasta, "gs*", "bin", "gswin64c.exe")))
+            candidatos.extend(glob.glob(os.path.join(pasta, "gs*", "bin", "gswin32c.exe")))
+        return next((c for c in candidatos if os.path.isfile(c)), None)
+
+
+    def comprimir_pdf(entrada, saida, resolucao=300):
+        """Comprime uma cópia de trabalho do PDF com Ghostscript."""
+        gs_path = localizar_ghostscript()
+        if not gs_path:
+            gs_path = filedialog.askopenfilename(
+                title="Selecione o executável do Ghostscript",
+                filetypes=[("Ghostscript", "*.exe"), ("Todos os arquivos", "*.*")],
+            )
+        if not gs_path:
+            raise FileNotFoundError("Ghostscript não foi localizado ou selecionado.")
+
+        preset = "/ebook" if resolucao <= 150 else "/prepress"
+        comando = [
+            gs_path,
+            "-sDEVICE=pdfwrite",
+            "-dCompatibilityLevel=1.4",
+            f"-dPDFSETTINGS={preset}",
+            "-dDownsampleColorImages=true",
+            "-dDownsampleGrayImages=true",
+            "-dDownsampleMonoImages=true",
+            f"-dColorImageResolution={resolucao}",
+            f"-dGrayImageResolution={resolucao}",
+            f"-dMonoImageResolution={resolucao}",
+            "-dNOPAUSE",
+            "-dQUIET",
+            "-dBATCH",
+            f"-sOutputFile={saida}",
+            entrada,
+        ]
+        subprocess.run(comando, check=True, capture_output=True, text=True)
+
+
+    def desenhar_marcas(page, trim, marcas, lado=None):
+        """
+        Desenha marcas de corte com vão.
+        - lado: se 'esquerda', desenha apenas marcas na esquerda; se 'direita', apenas na direita;
+                se None, desenha todas.
+        """
+        tam, gap = marcas.alcance, marcas.recuo
+        x0, y0, x1, y1 = trim
+        s = page.new_shape()
+    
+        if lado in (None, 'esquerda'):
+            # Canto superior esquerdo
+            s.draw_line((x0, y0 - tam), (x0, y0 - gap))
+            s.draw_line((x0 - tam, y0), (x0 - gap, y0))
+            # Canto inferior esquerdo
+            s.draw_line((x0, y1 + tam), (x0, y1 + gap))
+            s.draw_line((x0 - tam, y1), (x0 - gap, y1))
+    
+        if lado in (None, 'direita'):
+            # Canto superior direito
+            s.draw_line((x1, y0 - tam), (x1, y0 - gap))
+            s.draw_line((x1 + tam, y0), (x1 + gap, y0))
+            # Canto inferior direito
+            s.draw_line((x1, y1 + tam), (x1, y1 + gap))
+            s.draw_line((x1 + tam, y1), (x1 + gap, y1))
+    
+        finalizar_marcas(s, page, marcas)
+
+    def desenhar_marca_central_vertical(page, x, y0, y1, marcas):
+        """Desenha uma marca de corte vertical central (superior e inferior)"""
+        tam, gap = marcas.alcance, marcas.recuo
+        s = page.new_shape()
+        # Marca superior (acima)
+        s.draw_line((x, y0 - tam), (x, y0 - gap))
+        # Marca inferior (abaixo)
+        s.draw_line((x, y1 + tam), (x, y1 + gap))
+        finalizar_marcas(s, page, marcas)
+
+    def finalizar_marcas(shape, page, marcas):
+        if marcas.cortadas is not None:
+            caixa = shape.rect
+            tolerancia_pt = 0.02
+            if (caixa.x0 < -tolerancia_pt or caixa.y0 < -tolerancia_pt
+                    or caixa.x1 > page.rect.width + tolerancia_pt
+                    or caixa.y1 > page.rect.height + tolerancia_pt):
+                marcas.cortadas.add(page.number)
+        shape.finish(width=marcas.espessura)
+        shape.commit()
+
+
+    def aplicar_sangria_espelhada_externa(page, nova, trim_original, destino, sangria_pt, bordas, rotate=0, *, larguras_bordas=None):
+        """
+        Cria a sangria espelhada copiando os vetores e imagens originais do PDF.
+        Assim, não renderiza os recortes em RGB/CMYK nem recalcula suas separações.
+        """
+        mapa_bordas = {
+            0:   {'top': 'top', 'bottom': 'bottom', 'left': 'left', 'right': 'right'},
+            90:  {'top': 'right', 'bottom': 'left', 'left': 'top', 'right': 'bottom'},
+            180: {'top': 'bottom', 'bottom': 'top', 'left': 'right', 'right': 'left'},
+            270: {'top': 'left', 'bottom': 'right', 'left': 'bottom', 'right': 'top'}
+        }
+        mapa = mapa_bordas.get(rotate % 360, mapa_bordas[0])
+
+        larguras = dict.fromkeys(bordas, sangria_pt)
+        if larguras_bordas:
+            larguras.update(larguras_bordas)
+
+        for borda_dest in bordas:
+            medida = larguras[borda_dest]
+            borda_orig = mapa[borda_dest]
+            if borda_orig == 'top':
+                rect = fitz.Rect(trim_original.x0, trim_original.y0,
+                                 trim_original.x1, trim_original.y0 + medida)
+            elif borda_orig == 'bottom':
+                rect = fitz.Rect(trim_original.x0, trim_original.y1 - medida,
+                                 trim_original.x1, trim_original.y1)
+            elif borda_orig == 'left':
+                rect = fitz.Rect(trim_original.x0, trim_original.y0,
+                                 trim_original.x0 + medida, trim_original.y1)
+            elif borda_orig == 'right':
+                rect = fitz.Rect(trim_original.x1 - medida, trim_original.y0,
+                                 trim_original.x1, trim_original.y1)
+            else:
+                continue
+
+            if borda_dest == 'top':
+                dest_rect = fitz.Rect(destino.x0, destino.y0 - medida, destino.x1, destino.y0)
+                flip_h, flip_v = False, True
+            elif borda_dest == 'bottom':
+                dest_rect = fitz.Rect(destino.x0, destino.y1, destino.x1, destino.y1 + medida)
+                flip_h, flip_v = False, True
+            elif borda_dest == 'left':
+                dest_rect = fitz.Rect(destino.x0 - medida, destino.y0, destino.x0, destino.y1)
+                flip_h, flip_v = True, False
+            elif borda_dest == 'right':
+                dest_rect = fitz.Rect(destino.x1, destino.y0, destino.x1 + medida, destino.y1)
+                flip_h, flip_v = True, False
+            else:
+                continue
+
+            inserir_recorte_pdf_espelhado(
+                page, nova, rect, dest_rect, rotate=rotate,
+                flip_horizontal=flip_h, flip_vertical=flip_v,
+            )
+
+        cantos = [
+            ('top', 'left'),
+            ('top', 'right'),
+            ('bottom', 'left'),
+            ('bottom', 'right')
+        ]
+        for b1, b2 in cantos:
+            if b1 in bordas and b2 in bordas:
+                altura, largura = larguras[b1], larguras[b2]
+                por_borda_original = {mapa[b1]: altura, mapa[b2]: largura}
+                largura_orig = por_borda_original.get('left', por_borda_original.get('right'))
+                altura_orig = por_borda_original.get('top', por_borda_original.get('bottom'))
+                x0 = trim_original.x0 if 'left' in por_borda_original else trim_original.x1 - largura_orig
+                y0 = trim_original.y0 if 'top' in por_borda_original else trim_original.y1 - altura_orig
+                rect = fitz.Rect(x0, y0, x0 + largura_orig, y0 + altura_orig)
+
+                x = destino.x0 - largura if b2 == 'left' else destino.x1
+                y = destino.y0 - altura if b1 == 'top' else destino.y1
+                x1 = destino.x0 if b2 == 'left' else destino.x1 + largura
+                y1 = destino.y0 if b1 == 'top' else destino.y1 + altura
+                dest_rect = fitz.Rect(x, y, x1, y1)
+
+                inserir_recorte_pdf_espelhado(
+                    page, nova, rect, dest_rect, rotate=rotate,
+                    flip_horizontal=True, flip_vertical=True,
+                )
+
+
+    def pagina_tem_conteudo(page):
+        """Verifica se a página possui algum conteúdo (texto, imagens, vetores)"""
+        if page.get_contents():
+            return True
+        if page.get_text("text").strip():
+            return True
+        if page.get_images():
+            return True
+        return False
+
+    BASES_IMPOSICAO = ("Apara ou arte total (MediaBox)", "Apara ou área visível (CropBox)")
+
+
+    @contextmanager
+    def preparar_base_imposicao(doc, base):
+        # CropBox limita show_pdf_page mesmo quando o clip solicitado é maior.
+        # A alteração é em memória, com restauração inclusive em caso de erro.
+        with ExitStack() as restaurar:
+            if base == BASES_IMPOSICAO[0]:
+                for pagina in doc:
+                    if doc.xref_get_key(pagina.xref, "TrimBox")[0] != "null":
+                        continue
+                    media = pagina.mediabox
+                    crop = pagina.cropbox
+                    if (crop.x0 == media.x0 and crop.y0 == 0 and
+                            crop.width == media.width and crop.height == media.height):
+                        continue
+                    _, anterior = doc.xref_get_key(pagina.xref, "CropBox")
+                    restaurar.callback(doc.xref_set_key, pagina.xref, "CropBox", anterior)
+                    doc.xref_set_key(pagina.xref, "CropBox", "["+" ".join(map(str, media))+"]")
+            yield
+
+
+    def obter_area_corte_segura(page, w_ref, h_ref):
+        caixa = page.cropbox
+        corte = page.trimbox - (caixa.x0, caixa.y0, caixa.x0, caixa.y0)
+        if not corte.is_empty:
+            return corte
+        return fitz.Rect(0, 0, caixa.width or w_ref, caixa.height or h_ref)
+
+
+    def calcular_y_com_sangria(altura_pt, h, sangria_pt):
+        """
+        Calcula a posição y de uma página de altura h dentro de uma página de altura altura_pt,
+        garantindo que a página fique dentro dos limites com sangria.
+        Retorna y (coordenada superior) e um booleano indicando se foi possível aplicar sangria.
+        """
+        if h + 2 * sangria_pt > altura_pt:
+            y_center = (altura_pt - h) / 2
+            return y_center, False
+        else:
+            y_center = (altura_pt - h) / 2
+            y_min = sangria_pt
+            y_max = altura_pt - h - sangria_pt
+            y = max(y_min, min(y_center, y_max))
+            return y, True
+
+    @dataclass
+    class MarcasCorte:
+        alcance: float
+        recuo: float
+        espessura: float
+        cortadas: set | None = None
+
+
+    PAPEIS_RICOH = {
+        "Avena 80": 0.112,
+        "Offset 63": 0.078,
+        "Offset 75": 0.089,
+        "Offset 90": 0.108,
+        "Offset 120": 0.143,
+        "Couchê 90": 0.081,
+        "Couchê Fosco 115": 0.118,
+        "Couchê Fosco 150": 0.153,
+        "Pólen Natural 80": 0.108,
+    }
+    ESPESSURAS_PAPEIS = {
+        "Océ": {
+            **PAPEIS_RICOH,
+            "Offset 63": 0.096,
+            "Offset 56": 0.074,
+            "Couchê Fosco 115": 0.104,
+        },
+        "Atexco": {"Avena 80": 0.116, "Offset 63": 0.085, "Offset 75": 0.094},
+        "Ricoh": PAPEIS_RICOH,
+        "Baltoro": PAPEIS_RICOH,
+    }
+    CAPA_DURA_OFFSET75 = "Capa dura Offset 75 / Océ"
+    PONTOS_CAPA_DURA_OFFSET75 = ((158, 11.0), (280, 17.0), (328, 18.0), (672, 35.0))
+    PAPEIS_LOMBADA = {
+        f"{papel} / {impressora}": espessura
+        for impressora, papeis in ESPESSURAS_PAPEIS.items()
+        for papel, espessura in papeis.items()
+    }
+    LOMBADA_MINIMA_MM = 3.0
+    ACRESCIMO_LOMBADA_MM = 1.0
+
+
+    def calcular_lombada_mm(paginas, papel):
+        if paginas <= 0:
+            raise ValueError("Informe uma quantidade inteira e positiva de páginas do miolo.")
+        if papel == CAPA_DURA_OFFSET75:
+            pontos = PONTOS_CAPA_DURA_OFFSET75
+            anterior = (0, 0.0)
+            for seguinte in pontos:
+                if paginas <= seguinte[0]:
+                    break
+                anterior = seguinte
+            else:
+                anterior, seguinte = pontos[-2:]
+            p1, l1 = anterior
+            p2, l2 = seguinte
+            base = l1 + (paginas - p1) * (l2 - l1) / (p2 - p1)
+        else:
+            base = paginas / 2 * PAPEIS_LOMBADA[papel]
+        return max(base + ACRESCIMO_LOMBADA_MM, LOMBADA_MINIMA_MM)
+
+
+    @dataclass
+    class Capa:
+        lombada: float
+        orelha_esquerda: float
+        orelha_direita: float
+        marcas_de_dobra: bool
+        formato_livro: tuple[float, float] | None = None
+        ajustes_apara: dict[int, tuple[float, float]] | None = None
+
+        @property
+        def formato_aberto(self):
+            if self.formato_livro is None:
+                return None
+            largura, altura = self.formato_livro
+            return 2 * largura + self.lombada + self.orelha_esquerda + self.orelha_direita, altura
+
+        def vincos(self, apara):
+            painel = (apara.width - self.lombada - self.orelha_esquerda - self.orelha_direita) / 2
+            if self.formato_livro:
+                painel = self.formato_livro[0]
+            if painel <= 0:
+                raise ValueError("A lombada e as orelhas precisam caber na largura da apara, com espaço para a capa e a contracapa.")
+            limite_esquerdo = apara.x0 + self.orelha_esquerda
+            limite_direito = apara.x1 - self.orelha_direita
+            vincos = []
+            if self.orelha_esquerda:
+                vincos.append(("orelha", limite_esquerdo))
+            inicio_lombada = limite_esquerdo + painel
+            vincos.extend((("lombada", inicio_lombada), ("lombada", inicio_lombada + self.lombada)))
+            if self.orelha_direita:
+                vincos.append(("orelha", limite_direito))
+            return vincos
+
+
+    def obter_area_capa(pagina):
+        """Retorna a apara em coordenadas da página sem rotação."""
+        caixa = pagina.cropbox
+        recuo = (caixa.x0, caixa.y0, caixa.x0, caixa.y0)
+        corte = pagina.trimbox - recuo
+        area_visivel = fitz.Rect(0, 0, caixa.width, caixa.height)
+        if corte.is_empty or not area_visivel.contains(corte):
+            raise ValueError(f"Página {pagina.number + 1}: a apara da capa precisa estar dentro da área visível do PDF.")
+        return corte
+
+
+    def apara_visual_capa(pagina, capa, origem=None):
+        """Encaixa o formato aberto no PDF em coordenadas da arte exibida."""
+        if capa.formato_livro is None:
+            return obter_area_capa(pagina) * pagina.rotation_matrix
+
+        largura, altura = capa.formato_aberto
+        visivel = pagina.rect
+        if largura > visivel.width + 0.02 or altura > visivel.height + 0.02:
+            formato = f"{largura / PT_POR_MM:.2f} × {altura / PT_POR_MM:.2f} mm".replace(".", ",")
+            raise ValueError(f"Página {pagina.number + 1}: a apara de {formato} não cabe na área visível da arte. "
+                             "Confira as medidas do livro, da lombada e das orelhas.")
+
+        if origem is None:
+            try:
+                referencia = obter_area_capa(pagina) * pagina.rotation_matrix
+            except ValueError:
+                referencia = visivel
+            origem = ((referencia.x0 + referencia.x1 - largura) / 2,
+                      (referencia.y0 + referencia.y1 - altura) / 2)
+
+        x = max(visivel.x0, min(origem[0], visivel.x1 - largura))
+        y = max(visivel.y0, min(origem[1], visivel.y1 - altura))
+        return fitz.Rect(x, y, min(x + largura, visivel.x1), min(y + altura, visivel.y1))
+
+
+    @dataclass
+    class OpcoesMontagem:
+        montagem: str
+        largura: float | None
+        altura: float | None
+        margem_auto: float
+        espaco: float
+        sangria: float
+        marcas: MarcasCorte | None
+        identificacao: bool
+        alinhamento_x: str = "Original"
+        alinhamento_y: str = "Original"
+        deslocamento_x: float = 0
+        deslocamento_y: float = 0
+        capa: Capa | None = None
+        marcas_externas: bool = True
+        marca_personalizada: MarcaDagua | None = None
+        orientacao: str = "Do PDF"
+        girar_cartao: bool = False
+        base_imposicao: str = BASES_IMPOSICAO[0]
+        giro: float = 0
+        manter_tamanho_original: bool = True
+
+
+    MONTAGEM_CAPA = "Capa"
+    MONTAGENS_SIMPLES = ("1 na folha", "2 na folha", "2 na folha (↑/↓)")
+    MONTAGEM_SEQUENCIAL = "2 na folha (Step and Repeat)"
+    GRADES = ("4 na folha", "Cartão")
+    ORIENTACOES = ("Do PDF", "Retrato", "Paisagem")
+    MONTAGENS_COM_ESPACO = (*GRADES, *MONTAGENS_SIMPLES[1:], MONTAGEM_SEQUENCIAL)
+    MONTAGEM_DESLOCADA = "Corta-empilha deslocado (↑/↓)"
+    MARGEM_DESLOCADA_PT = 7 * MM
+    MONTAGENS_DUPLEX = ("Corta-empilha (↑/↓)", MONTAGEM_DESLOCADA, MONTAGEM_SEQUENCIAL)
+    ORDEM_MONTAGENS = (
+        *MONTAGENS_SIMPLES, MONTAGEM_SEQUENCIAL, GRADES[0],
+        "Corta-empilha (↑/↑)", MONTAGENS_DUPLEX[0], MONTAGEM_DESLOCADA,
+        "Grampo", MONTAGEM_CAPA, GRADES[1],
+    )
+    MONTAGENS_ANTIGAS = {
+        "2 na folha (sequencial frente e verso)": MONTAGEM_SEQUENCIAL,
+        "corta-empilha (↑/↑)": "Corta-empilha (↑/↑)",
+        "corta-empilha (↑/↓)": MONTAGENS_DUPLEX[0],
+        "corta-empilha deslocado (↑/↓)": MONTAGEM_DESLOCADA,
+        "grampo": "Grampo",
+        "2 na folha (cima/baixo)": MONTAGENS_SIMPLES[2],
+        "corta-empilha (cima)": "Corta-empilha (↑/↑)",
+        "corta-empilha (cima/baixo)": MONTAGENS_DUPLEX[0],
+        "corta-empilha deslocado (cima/baixo)": MONTAGEM_DESLOCADA,
+    }
+
+
+    def contar_faces(montagem, total):
+        if montagem in (*MONTAGENS_SIMPLES, *GRADES) or montagem == MONTAGEM_CAPA:
+            return total
+        if montagem in MONTAGENS_DUPLEX:
+            return 2 * ((total + 3) // 4)
+        return (total + 1) // 2
+
+
+    def calcular_sangria_no_vao(esquerda, direita, sangria):
+        """Limita cada faixa à metade do espaço entre as aparas."""
+        return min(sangria, max(0, direita.x0 - esquerda.x1) / 2)
+
+
+    def ajustar_eixo(inicio, fim, limite, alinhamento, sangria, marcas):
+        if alinhamento == "Original":
+            ajuste = 0
+        else:
+            margem_marcas = max(sangria, marcas)
+            margem = margem_marcas if fim - inicio + 2 * margem_marcas <= limite else sangria
+            if alinhamento in ("Esquerda", "Topo"):
+                ajuste = margem - inicio
+            elif alinhamento in ("Direita", "Base"):
+                ajuste = limite - margem - fim
+            else:
+                ajuste = (limite - inicio - fim) / 2
+        return ajuste
+
+
+    def resumo_deslocamento(opcoes, aplicado, areas, folha):
+        texto = ""
+        if aplicado is not None and (opcoes.deslocamento_x or opcoes.deslocamento_y):
+            x, y = aplicado
+            texto = f"\nDeslocamento aplicado: X {x / MM:+.2f} / Y {y / MM:+.2f} mm".replace(".", ",")
+        if any(r.x0 < -0.02 or r.y0 < -0.02 or r.x1 > folha.x1 + 0.02
+               or r.y1 > folha.y1 + 0.02 for r in areas):
+            texto += "\nA arte que ultrapassa a folha será recortada."
+        return texto
+
+
+    def definir_caixa_folha(pagina, area, sangria=False):
+        # A MediaBox gravada pelo PDF pode diferir da dimensão calculada por milésimos de ponto.
+        caixa = fitz.Rect(area) & pagina.mediabox
+        if caixa.is_empty:
+            return
+        gravar = pagina.set_bleedbox if sangria else pagina.set_trimbox
+        try:
+            gravar(caixa)
+        except ValueError:
+            epsilon = 0.002
+            limite = pagina.mediabox + (epsilon, epsilon, -epsilon, -epsilon)
+            gravar(caixa & limite)
+
+
+    def orientar_folha(largura, altura, orientacao):
+        if orientacao == "Retrato":
+            return min(largura, altura), max(largura, altura)
+        if orientacao == "Paisagem":
+            return max(largura, altura), min(largura, altura)
+        return largura, altura
+
+
+    def resumo_cartoes(areas):
+        colunas = len({round(area.x0, 3) for area in areas})
+        linhas = len(areas) // colunas
+        quantidade = len(areas)
+        pecas = "cartão" if quantidade == 1 else "cartões"
+        return f"{quantidade} {pecas} por folha (grade {colunas} × {linhas})"
+
+
+    def capacidade_grade(util_x, util_y, largura, altura, vao):
+        return (max(0, math.floor((util_x + vao + 0.01)/(largura + vao))),
+                max(0, math.floor((util_y + vao + 0.01)/(altura + vao))))
+
+
+    def montar_grade(doc, out, op, face, progresso, aparas, posicoes):
+        vao, sangria = op.espaco, op.sangria
+        margem = max(sangria, op.marcas.alcance if op.marcas else 0)
+        for idx in range(len(doc)) if face is None else (face,):
+            pagina = doc[idx]
+            origem = obter_area_corte_segura(pagina, pagina.rect.width, pagina.rect.height)
+            w, h = origem.width, origem.height
+            largura, altura = op.largura, op.altura
+            if largura is None:
+                if op.montagem == GRADES[0]:
+                    borda = max(margem, op.margem_auto + sangria)
+                    largura, altura = 2*w + vao + 2*borda, 2*h + vao + 2*borda
+                else:
+                    largura, altura = (v * MM for v in PAPER_SIZES["32x45"])
+            largura, altura = orientar_folha(largura, altura, op.orientacao)
+            util_x, util_y = largura - 2*margem, altura - 2*margem
+            cols, linhas = capacidade_grade(util_x, util_y, w, h, vao)
+            c2, l2 = capacidade_grade(util_x, util_y, h, w, vao)
+            girar = (op.girar_cartao and c2*l2 > cols*linhas if op.montagem == GRADES[1]
+                     else min(cols, linhas) < 2 and min(c2, l2) >= 2)
+            if girar:
+                w, h = h, w
+                cols, linhas = c2, l2
+            if op.montagem == GRADES[0]:
+                if min(cols, linhas) < 2:
+                    raise ValueError("Quatro peças em tamanho real não cabem. Aumente a folha ou reduza o vão.")
+                cols = linhas = 2
+            if not cols or not linhas:
+                raise ValueError("0 cartões por folha. Escolha outra orientação ou uma folha maior.")
+            bw, bh = cols*w + (cols-1)*vao, linhas*h + (linhas-1)*vao
+            x, y = (largura-bw)/2, (altura-bh)/2
+            dx = ajustar_eixo(x, x+bw, largura, op.alinhamento_x, sangria, margem) + op.deslocamento_x
+            dy = ajustar_eixo(y, y+bh, altura, op.alinhamento_y, sangria, margem) + op.deslocamento_y
+            folha = out.new_page(width=largura,height=altura)
+            areas = []
+            caixa_sangria = fitz.Rect()
+            # Monte a peça com sangria uma vez. Cada repetição referencia o mesmo objeto PDF.
+            with fitz.open() as normal, fitz.open() as modelo:
+                base = normal.new_page(width=w,height=h)
+                existe = pagina_tem_conteudo(pagina)
+                if existe:
+                    base.show_pdf_page(base.rect,doc,idx,clip=origem,rotate=90 if girar else 0)
+                tile = modelo.new_page(width=w+2*sangria,height=h+2*sangria)
+                centro = fitz.Rect(sangria,sangria,sangria+w,sangria+h)
+                if existe:
+                    tile.show_pdf_page(centro,normal,0)
+                    if sangria:
+                        aplicar_sangria_espelhada_externa(base,tile,base.rect,centro,sangria,["left","right","top","bottom"])
+                for linha in range(linhas):
+                    for col in range(cols):
+                        px, py = x+dx+col*(w+vao), y+dy+linha*(h+vao)
+                        area = fitz.Rect(px,py,px+w,py+h)
+                        areas.append(area)
+                        interno = min(vao/2,sangria)
+                        bordas = (-(interno if col else sangria), -(interno if linha else sangria),
+                                  interno if col+1<cols else sangria, interno if linha+1<linhas else sangria)
+                        if existe:
+                            destino = area + bordas
+                            folha.show_pdf_page(destino, modelo, 0, clip=centro+bordas)
+                            caixa_sangria |= destino & folha.rect
+            if op.marcas:
+                shape = folha.new_shape()
+                for xx in sorted({v for r in areas for v in (r.x0,r.x1)}):
+                    for yy, sinal in ((areas[0].y0,-1),(areas[-1].y1,1)):
+                        shape.draw_line((xx, yy+sinal*op.marcas.recuo),(xx, yy+sinal*op.marcas.alcance))
+                for yy in sorted({v for r in areas for v in (r.y0,r.y1)}):
+                    for xx, sinal in ((areas[0].x0,-1),(areas[-1].x1,1)):
+                        shape.draw_line((xx+sinal*op.marcas.recuo, yy),(xx+sinal*op.marcas.alcance, yy))
+                shape.finish(width=op.marcas.espessura)
+                shape.commit()
+            definir_caixa_folha(folha, areas[0])
+            if sangria and not caixa_sangria.is_empty:
+                definir_caixa_folha(folha, caixa_sangria, sangria=True)
+            if aparas is not None:
+                aparas[folha.number] = areas
+            if posicoes is not None:
+                posicoes[folha.number] = (op.deslocamento_x, op.deslocamento_y)
+            if progresso:
+                progresso(idx+1)
+
+
+    def montar_documento(doc, out, nome, opcoes, face=None, progresso=None, aparas=None, posicoes=None):
+        with preparar_base_imposicao(doc, opcoes.base_imposicao):
+            return montar_com_base_preparada(doc,out,nome,opcoes,face,progresso,aparas,posicoes)
+
+
+    def escala_para_folha(doc, opcoes):
+        largura, altura = orientar_folha(opcoes.largura, opcoes.altura, opcoes.orientacao)
+        montagem = opcoes.montagem
+        colunas = 1 if montagem in ("1 na folha", MONTAGEM_CAPA, GRADES[1]) else 2
+        linhas = 2 if montagem == GRADES[0] else 1
+        vao = opcoes.espaco
+        margem = max(opcoes.sangria, opcoes.marcas.alcance if opcoes.marcas else 0)
+        util_x = (largura - 2*margem - (colunas-1)*vao)/colunas
+        util_y = (altura - 2*margem - (linhas-1)*vao)/linhas
+        if montagem == MONTAGEM_DESLOCADA:
+            util_y -= 2*MARGEM_DESLOCADA_PT
+        if min(util_x, util_y) <= 0:
+            raise ValueError("A folha precisa ter espaço para a arte, a sangria, as marcas e o vão.")
+        escala = math.inf
+        for pagina in doc:
+            if opcoes.capa:
+                origem = apara_visual_capa(pagina, opcoes.capa,
+                                           (opcoes.capa.ajustes_apara or {}).get(pagina.number))
+            else:
+                origem = obter_area_corte_segura(pagina, pagina.cropbox.width, pagina.cropbox.height)
+                if montagem == "1 na folha":
+                    origem *= pagina.rotation_matrix
+            fator = min(util_x/origem.width, util_y/origem.height)
+            if montagem == GRADES[1]:
+                dimensoes = [(origem.width, origem.height)]
+                if opcoes.girar_cartao:
+                    dimensoes.append((origem.height, origem.width))
+                candidatas = []
+                for w, h in dimensoes:
+                    colunas_cartao, linhas_cartao = capacidade_grade(util_x, util_y, w, h, vao)
+                    quantidade = colunas_cartao * linhas_cartao
+                    c, l = (colunas_cartao, linhas_cartao) if quantidade else (1, 1)
+                    limite = min((util_x - (c-1)*vao)/(c*w), (util_y - (l-1)*vao)/(l*h))
+                    candidatas.append((quantidade, limite))
+                _, fator = max(candidatas)
+            elif montagem == GRADES[0]:
+                fator = max(fator, min(util_x/origem.height, util_y/origem.width))
+            escala = min(escala, fator)
+        return escala*(1 - 1e-7) if math.isfinite(escala) else 1.0
+
+
+    def copiar_arte_redimensionada(doc, destino, escala):
+        matriz = fitz.Matrix(escala, escala)
+        for pagina in doc:
+            rotacao = pagina.rotation
+            corte = obter_area_corte_segura(pagina, pagina.cropbox.width, pagina.cropbox.height)
+            nova = destino.new_page(width=pagina.cropbox.width*escala, height=pagina.cropbox.height*escala)
+            if pagina_tem_conteudo(pagina):
+                if rotacao:
+                    pagina.set_rotation(0)
+                try:
+                    nova.show_pdf_page(nova.rect, doc, pagina.number)
+                finally:
+                    if rotacao:
+                        pagina.set_rotation(rotacao)
+            definir_caixa_folha(nova, corte * matriz)
+            nova.set_rotation(rotacao)
+
+
+    def capa_redimensionada(capa, escala):
+        if capa is None:
+            return None
+        formato = tuple(v*escala for v in capa.formato_livro) if capa.formato_livro else None
+        ajustes = {i: (x*escala, y*escala) for i, (x, y) in (capa.ajustes_apara or {}).items()}
+        return replace(capa, lombada=capa.lombada*escala, orelha_esquerda=capa.orelha_esquerda*escala,
+                       orelha_direita=capa.orelha_direita*escala, formato_livro=formato, ajustes_apara=ajustes)
+
+
+    def montar_com_base_preparada(doc, out, nome, opcoes, face, progresso, aparas, posicoes):
+        """Monta todas as faces ou apenas a iteração necessária para a prévia."""
+        if opcoes.giro % 90:
+            with fitz.open() as tmp:
+                base = replace(opcoes, giro=0, deslocamento_x=0, deslocamento_y=0)
+                montar_com_base_preparada(doc,tmp,nome,base,face,progresso,aparas,posicoes)
+                for i, original in enumerate(tmp):
+                    rotacao = fitz.Matrix(opcoes.giro)
+                    caixa = original.rect * rotacao
+                    automatica = opcoes.largura is None
+                    w,h = (caixa.width,caixa.height) if automatica else (original.rect.width,original.rect.height)
+                    tx,ty = (w-caixa.width)/2-caixa.x0,(h-caixa.height)/2-caixa.y0
+                    tx += opcoes.deslocamento_x
+                    ty += opcoes.deslocamento_y
+                    matriz = rotacao * fitz.Matrix(1,0,0,1,tx,ty)
+                    if posicoes is not None:
+                        posicoes[i] = (opcoes.deslocamento_x, opcoes.deslocamento_y)
+                    pagina = out.new_page(width=w,height=h)
+                    if original.get_contents():
+                        pagina.show_pdf_page(original.rect*matriz,tmp,i,rotate=-opcoes.giro)
+                    definir_caixa_folha(pagina,original.trimbox*matriz)
+                    if original.parent.xref_get_key(original.xref, "BleedBox")[0] != "null":
+                        definir_caixa_folha(pagina,original.bleedbox*matriz,sangria=True)
+                    if aparas is not None:
+                        areas, anterior = aparas.get((i, "geometria"), (aparas[i], fitz.Matrix(1, 1)))
+                        aparas[i, "geometria"] = (areas, anterior * matriz)
+                        aparas[i] = tuple(r * matriz for r in areas)
+            return
+        if opcoes.giro:
+            # Monta no sistema de coordenadas anterior ao giro. Assim o formato
+            # fixo da folha, a escala e os deslocamentos finais são preservados.
+            giro = opcoes.giro
+            larg, alt = opcoes.largura, opcoes.altura
+            orientacao = opcoes.orientacao
+            if larg is not None:
+                larg, alt = orientar_folha(larg, alt, orientacao)
+                if giro % 180:
+                    larg, alt = alt, larg
+                orientacao = "Do PDF"
+            elif giro % 180:
+                orientacao = {"Paisagem": "Retrato", "Retrato": "Paisagem"}.get(orientacao, orientacao)
+            dx, dy = opcoes.deslocamento_x, opcoes.deslocamento_y
+            ax, ay = opcoes.alinhamento_x, opcoes.alinhamento_y
+            for _ in range(int(giro//90)):
+                dx, dy = dy, -dx
+                ax, ay = ({"Topo":"Esquerda","Base":"Direita"}.get(ay,ay),
+                          {"Esquerda":"Base","Direita":"Topo"}.get(ax,ax))
+            base = replace(opcoes, giro=0, largura=larg, altura=alt, orientacao=orientacao,
+                           alinhamento_x=ax, alinhamento_y=ay, deslocamento_x=dx, deslocamento_y=dy)
+            with fitz.open() as tmp:
+                montar_com_base_preparada(doc,tmp,nome,base,face,progresso,aparas,posicoes)
+                for i, original in enumerate(tmp):
+                    original.set_rotation(giro)
+                    matriz = original.rotation_matrix
+                    rect = original.rect
+                    trim = original.trimbox * matriz
+                    bleed = original.bleedbox * matriz
+                    original.set_rotation(0)
+                    pagina = out.new_page(width=rect.width,height=rect.height)
+                    if original.get_contents():
+                        pagina.show_pdf_page(rect,tmp,i,rotate=-giro)
+                    definir_caixa_folha(pagina,trim)
+                    if original.parent.xref_get_key(original.xref, "BleedBox")[0] != "null":
+                        definir_caixa_folha(pagina,bleed,sangria=True)
+                    if aparas is not None:
+                        areas, anterior = aparas.get((i, "geometria"), (aparas[i], fitz.Matrix(1, 1)))
+                        aparas[i, "geometria"] = (areas, anterior * matriz)
+                        aparas[i] = tuple(r * matriz for r in areas)
+                    if posicoes is not None and i in posicoes:
+                        x,y = posicoes[i]
+                        for _ in range(int(giro//90)):
+                            x,y = -y,x
+                        posicoes[i] = (x,y)
+            return
+        if opcoes.largura is not None and not opcoes.manter_tamanho_original:
+            escala = escala_para_folha(doc, opcoes)
+            if not math.isclose(escala, 1, rel_tol=1e-6):
+                capa = capa_redimensionada(opcoes.capa, escala)
+                if aparas is not None:
+                    aparas["escala"] = escala
+                    aparas["capa_ajustada"] = capa
+                base = replace(opcoes, capa=capa, manter_tamanho_original=True)
+                with fitz.open() as ajustado:
+                    copiar_arte_redimensionada(doc, ajustado, escala)
+                    return montar_com_base_preparada(ajustado, out, nome, base, face,
+                                                     progresso, aparas, posicoes)
+        montagem = opcoes.montagem
+        if montagem in GRADES:
+            return montar_grade(doc, out, opcoes, face, progresso, aparas, posicoes)
+        largura_pt, altura_pt = opcoes.largura, opcoes.altura
+        espaco_pt, sangria_pt = opcoes.espaco, opcoes.sangria
+        marcas = opcoes.marcas
+        pendentes = []
+        paginas_vazias = []
+        faces_por_iteracao = 2 if montagem == MONTAGEM_DESLOCADA else 1
+        total_iteracoes = contar_faces(montagem, len(doc)) // faces_por_iteracao
+        iteracoes = range(total_iteracoes) if face is None else (face // faces_por_iteracao,)
+
+        def posicionar(pagina, *retangulos):
+            eixos = (
+                (min(r.x0 for r in retangulos), max(r.x1 for r in retangulos),
+                 largura_pt, opcoes.alinhamento_x, opcoes.deslocamento_x),
+                (min(r.y0 for r in retangulos), max(r.y1 for r in retangulos),
+                 altura_pt, opcoes.alinhamento_y, opcoes.deslocamento_y),
+            )
+            alcance = marcas.alcance if marcas else 0
+            dx, dy = (ajustar_eixo(*eixo[:-1], sangria_pt, alcance) + eixo[-1] for eixo in eixos)
+            if posicoes is not None:
+                posicoes[pagina.number] = (opcoes.deslocamento_x, opcoes.deslocamento_y)
+            # A MediaBox recorta no tamanho da folha. O destino mantém a escala da arte.
+            destinos = tuple(r + (dx, dy, dx, dy) for r in retangulos)
+            if aparas is not None:
+                aparas[pagina.number] = destinos
+            return destinos
+
+        # Tamanho de referência (usado quando uma página não existe ou tem dimensões inválidas)
+        if len(doc) > 0:
+            ref_page = doc[0]
+            if ref_page.trimbox and ref_page.trimbox.width > 0 and ref_page.trimbox.height > 0:
+                w_ref = ref_page.trimbox.width
+                h_ref = ref_page.trimbox.height
+            else:
+                w_ref = ref_page.rect.width
+                h_ref = ref_page.rect.height
+            if w_ref <= 0 or h_ref <= 0:
+                w_ref, h_ref = 210*MM, 297*MM  # fallback A4
+        else:
+            w_ref, h_ref = 210*MM, 297*MM
+
+        if largura_pt is None:
+            if opcoes.capa and opcoes.capa.formato_livro:
+                maior_largura, maior_altura = opcoes.capa.formato_aberto
+            else:
+                maior_largura = maior_altura = 0
+                for pagina in doc:
+                    corte = (apara_visual_capa(pagina, opcoes.capa) if opcoes.capa
+                             else obter_area_corte_segura(pagina, w_ref, h_ref))
+                    if montagem == "1 na folha":
+                        corte = corte * pagina.rotation_matrix
+                    maior_largura = max(maior_largura, corte.width)
+                    maior_altura = max(maior_altura, corte.height)
+            # A área branca é externa à sangria real.
+            margem_auto_pt = opcoes.margem_auto + sangria_pt
+            if opcoes.capa and marcas:
+                margem_auto_pt = max(margem_auto_pt, marcas.alcance)
+
+            if montagem in ("1 na folha", MONTAGEM_CAPA):
+                largura_pt = maior_largura + 2 * margem_auto_pt
+                altura_pt = maior_altura + 2 * margem_auto_pt
+            else:
+                # As demais imposições posicionam até duas artes lado a lado.
+                largura_pt = 2 * maior_largura + espaco_pt + 2 * margem_auto_pt
+                altura_pt = maior_altura + 2 * margem_auto_pt
+
+            largura_orientada, altura_orientada = orientar_folha(largura_pt, altura_pt, opcoes.orientacao)
+            if largura_orientada != largura_pt:
+                # Vire a folha montada inteira para preservar a escala, a sangria e as marcas.
+                opcoes_orientadas = replace(opcoes, largura=largura_orientada, altura=altura_orientada,
+                                            orientacao="Do PDF", giro=90, manter_tamanho_original=True)
+                return montar_com_base_preparada(doc, out, nome, opcoes_orientadas,
+                                                 face, progresso, aparas, posicoes)
+
+        largura_pt, altura_pt = orientar_folha(largura_pt, altura_pt, opcoes.orientacao)
+
+        # Processamento
+        if montagem == "1 na folha":
+            for idx in iteracoes:
+                page = doc[idx]
+                trim_original = obter_area_corte_segura(page, w_ref, h_ref)
+                visual = trim_original * page.rotation_matrix
+                w, h = visual.width, visual.height
+                if w > largura_pt + 0.02 or h > altura_pt + 0.02:
+                    raise ValueError(f"Página {idx+1}: a arte mede {w/PT_POR_MM:.1f} × {h/PT_POR_MM:.1f} mm "
+                                     "e não cabe nesta folha. Confira a orientação ou selecione Automático.")
+
+                nova = out.new_page(width=largura_pt, height=altura_pt)
+
+                x = (largura_pt - w) / 2
+                if sangria_pt > 0:
+                    y, cabe = calcular_y_com_sangria(altura_pt, h, sangria_pt)
+                    sangria_aplicar = cabe
+                else:
+                    y = (altura_pt - h) / 2
+                    sangria_aplicar = False
+
+                destino = fitz.Rect(x, y, x + w, y + h)
+                destino, = posicionar(nova, destino)
+
+                definir_caixa_folha(nova, destino)
+                if pagina_tem_conteudo(page):
+                    rotacao = page.rotation
+                    if rotacao:
+                        page.set_rotation(0)
+                    try:
+                        nova.show_pdf_page(destino, doc, idx, clip=trim_original, rotate=-rotacao)
+                        if sangria_pt > 0 and sangria_aplicar:
+                            bleed = destino + (-sangria_pt,-sangria_pt,sangria_pt,sangria_pt)
+                            definir_caixa_folha(nova,bleed,sangria=True)
+                            aplicar_sangria_espelhada_externa(page,nova,trim_original,destino,sangria_pt,
+                                                            bordas=["top","bottom","left","right"],rotate=(-rotacao)%360)
+                    finally:
+                        if rotacao:
+                            page.set_rotation(rotacao)
+                    if opcoes.identificacao:
+                        adicionar_identificacao_gprint(pendentes,nova,destino,f"{idx+1}/{len(doc)} {nome}")
+                else:
+                    paginas_vazias.append(str(idx+1))
+
+                if marcas is not None:
+                    desenhar_marcas(nova, destino, marcas)
+
+                if progresso is not None:
+                    progresso(idx + 1)
+
+        elif montagem == MONTAGEM_CAPA:
+            for idx in iteracoes:
+                pagina = doc[idx]
+                apara_visual = apara_visual_capa(pagina, opcoes.capa, (opcoes.capa.ajustes_apara or {}).get(idx))
+                corte = apara_visual * pagina.derotation_matrix
+                rotacao_original = pagina.rotation
+                rotacao = -rotacao_original % 360
+                w, h = apara_visual.width, apara_visual.height
+                if w + 2 * sangria_pt > largura_pt + 0.02 or h + 2 * sangria_pt > altura_pt + 0.02:
+                    raise ValueError(f"Página {idx + 1}: a capa com a sangria não cabe na folha. "
+                                     "Escolha um formato maior ou use Automático.")
+
+                nova = out.new_page(width=largura_pt, height=altura_pt)
+                x, y = (largura_pt - w) / 2, (altura_pt - h) / 2
+                destino, = posicionar(nova, fitz.Rect(x, y, x + w, y + h))
+                try:
+                    vincos = opcoes.capa.vincos(destino)
+                except ValueError as erro:
+                    raise ValueError(f"Página {idx + 1}: {erro}") from None
+                definir_caixa_folha(nova, destino)
+
+                if pagina_tem_conteudo(pagina):
+                    if rotacao_original:
+                        pagina.set_rotation(0)
+                    try:
+                        nova.show_pdf_page(destino, doc, idx, clip=corte, rotate=rotacao)
+                        if sangria_pt > 0:
+                            bleed = destino + (-sangria_pt, -sangria_pt, sangria_pt, sangria_pt)
+                            definir_caixa_folha(nova, bleed, sangria=True)
+                            aplicar_sangria_espelhada_externa(
+                                pagina, nova, corte, destino, sangria_pt,
+                                bordas=["top", "bottom", "left", "right"], rotate=rotacao,
+                            )
+                    finally:
+                        if rotacao_original:
+                            pagina.set_rotation(rotacao_original)
+                    if opcoes.identificacao:
+                        adicionar_identificacao_gprint(pendentes, nova, destino, f"{idx + 1}/{len(doc)} {nome}")
+
+                if marcas is not None:
+                    if opcoes.marcas_externas:
+                        desenhar_marcas(nova, destino, marcas)
+                    if opcoes.capa.marcas_de_dobra:
+                        for _, x_vinco in vincos:
+                            desenhar_marca_central_vertical(nova, x_vinco, destino.y0, destino.y1, marcas)
+
+                if progresso is not None:
+                    progresso(idx + 1)
+
+        elif montagem in MONTAGENS_COM_ESPACO:
+            sequencial = montagem == MONTAGEM_SEQUENCIAL
+            rotacao_esquerda = 180 if montagem == "2 na folha (↑/↓)" else 0
+            total = len(doc)
+
+            for idx in iteracoes:
+                indices = (2 * idx, 2 * idx + 1) if sequencial else (idx, idx)
+                paginas = tuple(doc[i] if i < total else None for i in indices)
+                cortes = tuple(obter_area_corte_segura(p, w_ref, h_ref) if p is not None else None for p in paginas)
+                corte_padrao = next((corte for corte in cortes if corte is not None), fitz.Rect(0, 0, w_ref, h_ref))
+                corte1, corte2 = (corte if corte is not None else corte_padrao for corte in cortes)
+
+                nova = out.new_page(width=largura_pt, height=altura_pt)
+                x1 = (largura_pt - (corte1.width + corte2.width + espaco_pt + 2 * sangria_pt)) / 2 + sangria_pt
+                x2 = x1 + corte1.width + espaco_pt
+                y1, cabe1 = calcular_y_com_sangria(altura_pt, corte1.height, sangria_pt)
+                y2, cabe2 = calcular_y_com_sangria(altura_pt, corte2.height, sangria_pt)
+                destino1 = fitz.Rect(x1, y1, x1 + corte1.width, y1 + corte1.height)
+                destino2 = fitz.Rect(x2, y2, x2 + corte2.width, y2 + corte2.height)
+                destino1, destino2 = posicionar(nova, destino1, destino2)
+
+                conteudos = tuple(p is not None and pagina_tem_conteudo(p) for p in paginas)
+                rotacoes = (rotacao_esquerda, 0)
+                destinos = (destino1, destino2)
+                for pagina, tem_arte, corte, destino, rotacao in zip(
+                    paginas, conteudos, (corte1, corte2), destinos, rotacoes
+                ):
+                    if not tem_arte:
+                        continue
+                    try:
+                        nova.show_pdf_page(destino, doc, pagina.number, clip=corte, rotate=rotacao)
+                        if opcoes.identificacao:
+                            texto_id = f"{pagina.number + 1}/{total} {nome}"
+                            adicionar_identificacao_gprint(pendentes, nova, destino, texto_id, rotacao=rotacao)
+                    except Exception:
+                        paginas_vazias.append(str(pagina.number + 1))
+
+                sangria_interna = calcular_sangria_no_vao(destino1, destino2, sangria_pt)
+                if sangria_pt > 0:
+                    for lado, (externa, interna, cabe) in enumerate((("left", "right", cabe1), ("right", "left", cabe2))):
+                        if not conteudos[lado] or (not cabe and sangria_interna == 0):
+                            continue
+                        bordas = ["top", "bottom", externa] if cabe else []
+                        if sangria_interna > 0:
+                            bordas.append(interna)
+                        aplicar_sangria_espelhada_externa(
+                            paginas[lado], nova, (corte1, corte2)[lado], destinos[lado], sangria_pt, bordas,
+                            rotate=rotacoes[lado], larguras_bordas={interna: sangria_interna},
+                        )
+
+                if sangria_pt > 0 and ((conteudos[0] and cabe1) or (conteudos[1] and cabe2)):
+                    bleed_total = fitz.Rect(
+                        destino1.x0 - sangria_pt,
+                        min(destino1.y0, destino2.y0) - sangria_pt,
+                        destino2.x1 + sangria_pt,
+                        max(destino1.y1, destino2.y1) + sangria_pt,
+                    )
+                    if bleed_total.width > 0 and bleed_total.height > 0:
+                        definir_caixa_folha(nova, bleed_total, sangria=True)
+
+                definir_caixa_folha(nova, destino1)
+                if marcas is not None:
+                    desenhar_marcas(nova, destino1, marcas, lado="esquerda")
+                    if espaco_pt > 0:
+                        desenhar_marca_central_vertical(nova, destino1.x1, destino1.y0, destino1.y1, marcas)
+                    desenhar_marcas(nova, destino2, marcas, lado="direita")
+                    if espaco_pt > 0:
+                        desenhar_marca_central_vertical(nova, destino2.x0, destino2.y0, destino2.y1, marcas)
+                    else:
+                        desenhar_marca_central_vertical(nova, destino1.x1, destino1.y0, destino1.y1, marcas)
+
+                if progresso is not None:
+                    progresso(idx + 1)
+
+        elif montagem == "Corta-empilha (↑/↑)":
+            total = len(doc)
+            metade1 = (total + 1) // 2
+            espaco_pt = 0  # força zero
+
+            for i in iteracoes:
+                if i % 2 == 0:
+                    idx_esq = i if i < metade1 else None
+                    idx_dir = (metade1 + i) if (metade1 + i) < total else None
+                else:
+                    idx_esq = (metade1 + i) if (metade1 + i) < total else None
+                    idx_dir = i if i < metade1 else None
+
+                page_esq = doc[idx_esq] if idx_esq is not None else None
+                page_dir = doc[idx_dir] if idx_dir is not None else None
+
+                if page_esq:
+                    trim_esq = obter_area_corte_segura(page_esq, w_ref, h_ref)
+                    w_esq = trim_esq.width
+                    h_esq = trim_esq.height
+                else:
+                    trim_esq = None
+                    w_esq = w_ref
+                    h_esq = h_ref
+
+                if page_dir:
+                    trim_dir = obter_area_corte_segura(page_dir, w_ref, h_ref)
+                    w_dir = trim_dir.width
+                    h_dir = trim_dir.height
+                else:
+                    trim_dir = None
+                    w_dir = w_ref
+                    h_dir = h_ref
+
+                nova = out.new_page(width=largura_pt, height=altura_pt)
+
+                if sangria_pt > 0:
+                    y_esq, cabe_esq = calcular_y_com_sangria(altura_pt, h_esq, sangria_pt)
+                    y_dir, cabe_dir = calcular_y_com_sangria(altura_pt, h_dir, sangria_pt)
+                    sangria_aplicar_esq = cabe_esq and page_esq is not None
+                    sangria_aplicar_dir = cabe_dir and page_dir is not None
+                else:
+                    y_esq = (altura_pt - h_esq) / 2
+                    y_dir = (altura_pt - h_dir) / 2
+                    sangria_aplicar_esq = sangria_aplicar_dir = False
+
+                largura_total = w_esq + w_dir + espaco_pt + 2 * sangria_pt
+                x_inicio = (largura_pt - largura_total) / 2
+
+                x1 = x_inicio + sangria_pt
+                destino1 = fitz.Rect(x1, y_esq, x1 + w_esq, y_esq + h_esq)
+
+                x2 = x1 + w_esq + espaco_pt
+                destino2 = fitz.Rect(x2, y_dir, x2 + w_dir, y_dir + h_dir)
+                destino1, destino2 = posicionar(nova, destino1, destino2)
+
+                if page_esq and pagina_tem_conteudo(page_esq):
+                    try:
+                        nova.show_pdf_page(destino1, doc, idx_esq, clip=trim_esq)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova, destino1, f"{idx_esq + 1}/{total} {nome}"
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_esq+1))
+                elif page_esq is None:
+                    pass
+                else:
+                    paginas_vazias.append(str(idx_esq+1))
+
+                if page_dir and pagina_tem_conteudo(page_dir):
+                    try:
+                        nova.show_pdf_page(destino2, doc, idx_dir, clip=trim_dir)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova, destino2, f"{idx_dir + 1}/{total} {nome}"
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_dir+1))
+                elif page_dir is None:
+                    pass
+                else:
+                    paginas_vazias.append(str(idx_dir+1))
+
+                if sangria_pt > 0:
+                    if page_esq and pagina_tem_conteudo(page_esq) and sangria_aplicar_esq:
+                        aplicar_sangria_espelhada_externa(page_esq, nova, trim_esq, destino1, sangria_pt,
+                                                          bordas=['top', 'bottom', 'left'])
+                    if page_dir and pagina_tem_conteudo(page_dir) and sangria_aplicar_dir:
+                        aplicar_sangria_espelhada_externa(page_dir, nova, trim_dir, destino2, sangria_pt,
+                                                          bordas=['top', 'bottom', 'right'])
+
+                    bleed_total = fitz.Rect(
+                        destino1.x0 - sangria_pt,
+                        min(destino1.y0, destino2.y0) - sangria_pt,
+                        destino2.x1 + sangria_pt,
+                        max(destino1.y1, destino2.y1) + sangria_pt
+                    )
+                    if bleed_total.width > 0 and bleed_total.height > 0:
+                        definir_caixa_folha(nova, bleed_total, sangria=True)
+
+                definir_caixa_folha(nova, destino1)
+
+                if marcas is not None:
+                    if espaco_pt > 0:
+                        # nunca ocorre pois espaco_pt=0
+                        pass
+                    else:
+                        desenhar_marcas(nova, destino1, marcas, lado='esquerda')
+                        desenhar_marcas(nova, destino2, marcas, lado='direita')
+                        x_centro = destino1.x1
+                        desenhar_marca_central_vertical(nova, x_centro, destino1.y0, destino1.y1,
+                                                        marcas)
+
+                if progresso is not None:
+                    progresso(i + 1)
+
+        elif montagem == "Corta-empilha (↑/↓)":
+            total_original = len(doc)
+        
+            # 1. Adicionar páginas em branco no final se o total não for múltiplo de 4
+            if total_original % 4 != 0:
+                faltam = 4 - (total_original % 4)
+                for _ in range(faltam):
+                    doc.new_page(width=w_ref, height=h_ref)
+        
+            total = len(doc)             # agora múltiplo de 4
+            metade = total // 2          # as duas metades têm exatamente 'metade' páginas
+            espaco_pt = 0
+
+            for i in iteracoes:
+                # Determinar os índices das páginas esquerda e direita conforme o exemplo:
+                #   frente (i par): esq = metade inferior (pág 51, 53...), dir = metade superior (pág 1, 3...)
+                #   verso (i ímpar): esq = metade superior (pág 2, 4...), dir = metade inferior (pág 52, 54...)
+                if i % 2 == 0:
+                    idx_esq = metade + i
+                    idx_dir = i
+                else:
+                    idx_esq = i
+                    idx_dir = metade + i
+
+                # Segurança (embora com total múltiplo de 4 nunca estoure)
+                idx_esq = idx_esq if idx_esq < total else None
+                idx_dir = idx_dir if idx_dir < total else None
+
+                page_esq = doc[idx_esq] if idx_esq is not None else None
+                page_dir = doc[idx_dir] if idx_dir is not None else None
+
+                # Páginas da metade inferior (índices >= metade) precisam de rotação 180°
+                rot_esq = (idx_esq is not None and idx_esq >= metade)
+                rot_dir = (idx_dir is not None and idx_dir >= metade)
+
+                # Preparar áreas de corte seguras e dimensões
+                if page_esq:
+                    trim_esq = obter_area_corte_segura(page_esq, w_ref, h_ref)
+                    w_esq = trim_esq.width
+                    h_esq = trim_esq.height
+                else:
+                    trim_esq = None
+                    w_esq = w_ref
+                    h_esq = h_ref
+
+                if page_dir:
+                    trim_dir = obter_area_corte_segura(page_dir, w_ref, h_ref)
+                    w_dir = trim_dir.width
+                    h_dir = trim_dir.height
+                else:
+                    trim_dir = None
+                    w_dir = w_ref
+                    h_dir = h_ref
+
+                nova = out.new_page(width=largura_pt, height=altura_pt)
+
+                # Calcular posições Y com sangria
+                if sangria_pt > 0:
+                    y_esq, cabe_esq = calcular_y_com_sangria(altura_pt, h_esq, sangria_pt)
+                    y_dir, cabe_dir = calcular_y_com_sangria(altura_pt, h_dir, sangria_pt)
+                    sangria_aplicar_esq = cabe_esq and page_esq is not None
+                    sangria_aplicar_dir = cabe_dir and page_dir is not None
+                else:
+                    y_esq = (altura_pt - h_esq) / 2
+                    y_dir = (altura_pt - h_dir) / 2
+                    sangria_aplicar_esq = sangria_aplicar_dir = False
+
+                # Calcular posicionamento horizontal
+                largura_total = w_esq + w_dir + espaco_pt + 2 * sangria_pt
+                x_inicio = (largura_pt - largura_total) / 2
+
+                x1 = x_inicio + sangria_pt
+                destino1 = fitz.Rect(x1, y_esq, x1 + w_esq, y_esq + h_esq)
+
+                x2 = x1 + w_esq + espaco_pt
+                destino2 = fitz.Rect(x2, y_dir, x2 + w_dir, y_dir + h_dir)
+                destino1, destino2 = posicionar(nova, destino1, destino2)
+
+                # Inserir páginas
+                if page_esq and pagina_tem_conteudo(page_esq):
+                    try:
+                        nova.show_pdf_page(destino1, doc, idx_esq, clip=trim_esq, rotate=180 if rot_esq else 0)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova, destino1, f"{idx_esq + 1}/{total} {nome}",
+                                rotacao=180 if rot_esq else 0
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_esq+1))
+                elif page_esq is None:
+                    pass
+                else:
+                    paginas_vazias.append(str(idx_esq+1))
+
+                if page_dir and pagina_tem_conteudo(page_dir):
+                    try:
+                        nova.show_pdf_page(destino2, doc, idx_dir, clip=trim_dir, rotate=180 if rot_dir else 0)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova, destino2, f"{idx_dir + 1}/{total} {nome}",
+                                rotacao=180 if rot_dir else 0
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_dir+1))
+                elif page_dir is None:
+                    pass
+                else:
+                    paginas_vazias.append(str(idx_dir+1))
+
+                # Aplicar sangria externa
+                if sangria_pt > 0:
+                    if page_esq and pagina_tem_conteudo(page_esq) and sangria_aplicar_esq:
+                        aplicar_sangria_espelhada_externa(page_esq, nova, trim_esq, destino1, sangria_pt,
+                                                        bordas=['top', 'bottom', 'left'],
+                                                        rotate=180 if rot_esq else 0)
+                    if page_dir and pagina_tem_conteudo(page_dir) and sangria_aplicar_dir:
+                        aplicar_sangria_espelhada_externa(page_dir, nova, trim_dir, destino2, sangria_pt,
+                                                        bordas=['top', 'bottom', 'right'],
+                                                        rotate=180 if rot_dir else 0)
+
+                    bleed_total = fitz.Rect(
+                        destino1.x0 - sangria_pt,
+                        min(destino1.y0, destino2.y0) - sangria_pt,
+                        destino2.x1 + sangria_pt,
+                        max(destino1.y1, destino2.y1) + sangria_pt
+                    )
+                    if bleed_total.width > 0 and bleed_total.height > 0:
+                        definir_caixa_folha(nova, bleed_total, sangria=True)
+
+                definir_caixa_folha(nova, destino1)
+
+                # Marcas de corte
+                if marcas is not None:
+                    if espaco_pt > 0:
+                        pass
+                    else:
+                        desenhar_marcas(nova, destino1, marcas, lado='esquerda')
+                        desenhar_marcas(nova, destino2, marcas, lado='direita')
+                        x_centro = destino1.x1
+                        desenhar_marca_central_vertical(nova, x_centro, destino1.y0, destino1.y1,
+                                                        marcas)
+
+                if progresso is not None:
+                    progresso(i + 1)
+
+        elif montagem == MONTAGEM_DESLOCADA:
+            # Montagem brochura deslocada - versão INVERTIDA para teste
+            total = len(doc)
+            metade1 = (total + 1) // 2
+
+            espaco_pt = 0
+
+            margem_desloc_pt = MARGEM_DESLOCADA_PT
+
+            for i in iteracoes:
+                # --- Frente da folha ---
+                idx_esq_frente = metade1 + 2 * i
+                idx_dir_frente = 2 * i
+
+                page_esq_f = doc[idx_esq_frente] if idx_esq_frente < total else None
+                page_dir_f = doc[idx_dir_frente] if idx_dir_frente < metade1 else None
+
+                rot_esq_f = (idx_esq_frente >= metade1) if page_esq_f else False
+                rot_dir_f = (idx_dir_frente >= metade1) if page_dir_f else False
+
+                # --- Verso da folha ---
+                idx_esq_verso = 2 * i + 1
+                idx_dir_verso = metade1 + 2 * i + 1
+
+                page_esq_v = doc[idx_esq_verso] if idx_esq_verso < metade1 else None
+                page_dir_v = doc[idx_dir_verso] if idx_dir_verso < total else None
+
+                rot_esq_v = (idx_esq_verso >= metade1) if page_esq_v else False
+                rot_dir_v = (idx_dir_verso >= metade1) if page_dir_v else False
+
+                # Dimensões (mesma lógica)
+                # Frente
+                if page_esq_f:
+                    trim_esq_f = obter_area_corte_segura(page_esq_f, w_ref, h_ref)
+                    w_esq_f, h_esq_f = trim_esq_f.width, trim_esq_f.height
+                else:
+                    trim_esq_f, w_esq_f, h_esq_f = None, w_ref, h_ref
+
+                if page_dir_f:
+                    trim_dir_f = obter_area_corte_segura(page_dir_f, w_ref, h_ref)
+                    w_dir_f, h_dir_f = trim_dir_f.width, trim_dir_f.height
+                else:
+                    trim_dir_f, w_dir_f, h_dir_f = None, w_ref, h_ref
+
+                # Verso
+                if page_esq_v:
+                    trim_esq_v = obter_area_corte_segura(page_esq_v, w_ref, h_ref)
+                    w_esq_v, h_esq_v = trim_esq_v.width, trim_esq_v.height
+                else:
+                    trim_esq_v, w_esq_v, h_esq_v = None, w_ref, h_ref
+
+                if page_dir_v:
+                    trim_dir_v = obter_area_corte_segura(page_dir_v, w_ref, h_ref)
+                    w_dir_v, h_dir_v = trim_dir_v.width, trim_dir_v.height
+                else:
+                    trim_dir_v, w_dir_v, h_dir_v = None, w_ref, h_ref
+
+                # ----- FRENTE (esquerda no TOPO, direita no FUNDO) -----
+                nova_frente = out.new_page(width=largura_pt, height=altura_pt)
+
+                # AJUSTE AQUI: frente esquerda = topo, direita = fundo
+                y_esq_f = margem_desloc_pt + (sangria_pt if sangria_pt > 0 else 0)  # topo
+                y_dir_f = altura_pt - h_dir_f - margem_desloc_pt - (sangria_pt if sangria_pt > 0 else 0)  # fundo
+
+                if sangria_pt > 0:
+                    y_esq_f = max(sangria_pt, min(y_esq_f, altura_pt - h_esq_f - sangria_pt))
+                    y_dir_f = max(sangria_pt, min(y_dir_f, altura_pt - h_dir_f - sangria_pt))
+                    sangria_aplicar_esq_f = (page_esq_f is not None)
+                    sangria_aplicar_dir_f = (page_dir_f is not None)
+                else:
+                    sangria_aplicar_esq_f = sangria_aplicar_dir_f = False
+
+                largura_total_f = w_esq_f + w_dir_f + espaco_pt + 2 * sangria_pt
+                x_inicio_f = (largura_pt - largura_total_f) / 2
+
+                x1_f = x_inicio_f + sangria_pt
+                destino1_f = fitz.Rect(x1_f, y_esq_f, x1_f + w_esq_f, y_esq_f + h_esq_f)
+
+                x2_f = x1_f + w_esq_f + espaco_pt
+                destino2_f = fitz.Rect(x2_f, y_dir_f, x2_f + w_dir_f, y_dir_f + h_dir_f)
+                destino1_f, destino2_f = posicionar(nova_frente, destino1_f, destino2_f)
+
+                if page_esq_f and pagina_tem_conteudo(page_esq_f):
+                    try:
+                        nova_frente.show_pdf_page(destino1_f, doc, idx_esq_frente, clip=trim_esq_f, rotate=180 if rot_esq_f else 0)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova_frente, destino1_f,
+                                f"{idx_esq_frente + 1}/{total} {nome}",
+                                rotacao=180 if rot_esq_f else 0
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_esq_frente+1))
+                if page_dir_f and pagina_tem_conteudo(page_dir_f):
+                    try:
+                        nova_frente.show_pdf_page(destino2_f, doc, idx_dir_frente, clip=trim_dir_f, rotate=180 if rot_dir_f else 0)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova_frente, destino2_f,
+                                f"{idx_dir_frente + 1}/{total} {nome}",
+                                rotacao=180 if rot_dir_f else 0
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_dir_frente+1))
+
+                if sangria_pt > 0:
+                    if page_esq_f and pagina_tem_conteudo(page_esq_f) and sangria_aplicar_esq_f:
+                        aplicar_sangria_espelhada_externa(page_esq_f, nova_frente, trim_esq_f, destino1_f, sangria_pt,
+                                                          bordas=['top', 'bottom', 'left'], rotate=180 if rot_esq_f else 0)
+                    if page_dir_f and pagina_tem_conteudo(page_dir_f) and sangria_aplicar_dir_f:
+                        aplicar_sangria_espelhada_externa(page_dir_f, nova_frente, trim_dir_f, destino2_f, sangria_pt,
+                                                          bordas=['top', 'bottom', 'right'], rotate=180 if rot_dir_f else 0)
+                    bleed_total_f = fitz.Rect(
+                        destino1_f.x0 - sangria_pt,
+                        min(destino1_f.y0, destino2_f.y0) - sangria_pt,
+                        destino2_f.x1 + sangria_pt,
+                        max(destino1_f.y1, destino2_f.y1) + sangria_pt
+                    )
+                    if bleed_total_f.width > 0 and bleed_total_f.height > 0:
+                        definir_caixa_folha(nova_frente, bleed_total_f, sangria=True)
+
+                definir_caixa_folha(nova_frente, destino1_f)
+                if marcas is not None:
+                    desenhar_marcas(nova_frente, destino1_f, marcas, lado='esquerda')
+                    desenhar_marcas(nova_frente, destino2_f, marcas, lado='direita')
+                    x_centro_f = destino1_f.x1
+                    desenhar_marca_central_vertical(nova_frente, x_centro_f, destino1_f.y0, destino1_f.y1, marcas)
+
+                # ----- VERSO (esquerda no FUNDO, direita no TOPO) -----
+                nova_verso = out.new_page(width=largura_pt, height=altura_pt)
+
+                # AJUSTE AQUI: verso esquerda = fundo, direita = topo
+                y_esq_v = altura_pt - h_esq_v - margem_desloc_pt - (sangria_pt if sangria_pt > 0 else 0)  # fundo
+                y_dir_v = margem_desloc_pt + (sangria_pt if sangria_pt > 0 else 0)  # topo
+
+                if sangria_pt > 0:
+                    y_esq_v = max(sangria_pt, min(y_esq_v, altura_pt - h_esq_v - sangria_pt))
+                    y_dir_v = max(sangria_pt, min(y_dir_v, altura_pt - h_dir_v - sangria_pt))
+                    sangria_aplicar_esq_v = (page_esq_v is not None)
+                    sangria_aplicar_dir_v = (page_dir_v is not None)
+                else:
+                    sangria_aplicar_esq_v = sangria_aplicar_dir_v = False
+
+                largura_total_v = w_esq_v + w_dir_v + espaco_pt + 2 * sangria_pt
+                x_inicio_v = (largura_pt - largura_total_v) / 2
+
+                x1_v = x_inicio_v + sangria_pt
+                destino1_v = fitz.Rect(x1_v, y_esq_v, x1_v + w_esq_v, y_esq_v + h_esq_v)
+
+                x2_v = x1_v + w_esq_v + espaco_pt
+                destino2_v = fitz.Rect(x2_v, y_dir_v, x2_v + w_dir_v, y_dir_v + h_dir_v)
+                destino1_v, destino2_v = posicionar(nova_verso, destino1_v, destino2_v)
+
+                if page_esq_v and pagina_tem_conteudo(page_esq_v):
+                    try:
+                        nova_verso.show_pdf_page(destino1_v, doc, idx_esq_verso, clip=trim_esq_v, rotate=180 if rot_esq_v else 0)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova_verso, destino1_v,
+                                f"{idx_esq_verso + 1}/{total} {nome}",
+                                rotacao=180 if rot_esq_v else 0
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_esq_verso+1))
+                if page_dir_v and pagina_tem_conteudo(page_dir_v):
+                    try:
+                        nova_verso.show_pdf_page(destino2_v, doc, idx_dir_verso, clip=trim_dir_v, rotate=180 if rot_dir_v else 0)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova_verso, destino2_v,
+                                f"{idx_dir_verso + 1}/{total} {nome}",
+                                rotacao=180 if rot_dir_v else 0
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_dir_verso+1))
+
+                if sangria_pt > 0:
+                    if page_esq_v and pagina_tem_conteudo(page_esq_v) and sangria_aplicar_esq_v:
+                        aplicar_sangria_espelhada_externa(page_esq_v, nova_verso, trim_esq_v, destino1_v, sangria_pt,
+                                                          bordas=['top', 'bottom', 'left'], rotate=180 if rot_esq_v else 0)
+                    if page_dir_v and pagina_tem_conteudo(page_dir_v) and sangria_aplicar_dir_v:
+                        aplicar_sangria_espelhada_externa(page_dir_v, nova_verso, trim_dir_v, destino2_v, sangria_pt,
+                                                          bordas=['top', 'bottom', 'right'], rotate=180 if rot_dir_v else 0)
+                    bleed_total_v = fitz.Rect(
+                        destino1_v.x0 - sangria_pt,
+                        min(destino1_v.y0, destino2_v.y0) - sangria_pt,
+                        destino2_v.x1 + sangria_pt,
+                        max(destino1_v.y1, destino2_v.y1) + sangria_pt
+                    )
+                    if bleed_total_v.width > 0 and bleed_total_v.height > 0:
+                        definir_caixa_folha(nova_verso, bleed_total_v, sangria=True)
+
+                definir_caixa_folha(nova_verso, destino1_v)
+                if marcas is not None:
+                    desenhar_marcas(nova_verso, destino1_v, marcas, lado='esquerda')
+                    desenhar_marcas(nova_verso, destino2_v, marcas, lado='direita')
+                    x_centro_v = destino1_v.x1
+                    desenhar_marca_central_vertical(nova_verso, x_centro_v, destino1_v.y0, destino1_v.y1, marcas)
+
+
+                if progresso is not None:
+                    progresso(i + 1)
+
+        elif montagem == "Grampo":
+            total = len(doc)
+            espaco_pt = 0
+
+            for i in iteracoes:
+                if i % 2 == 0:
+                    idx_esq = total - i if total - i >= 1 else None
+                    idx_dir = i + 1 if i + 1 <= total else None
+                else:
+                    idx_esq = i + 1 if i + 1 <= total else None
+                    idx_dir = total - i if total - i >= 1 else None
+
+                page_esq = doc[idx_esq - 1] if idx_esq is not None else None
+                page_dir = doc[idx_dir - 1] if idx_dir is not None else None
+
+                if page_esq:
+                    trim_esq = obter_area_corte_segura(page_esq, w_ref, h_ref)
+                    w_esq = trim_esq.width
+                    h_esq = trim_esq.height
+                else:
+                    trim_esq = None
+                    w_esq = w_ref
+                    h_esq = h_ref
+
+                if page_dir:
+                    trim_dir = obter_area_corte_segura(page_dir, w_ref, h_ref)
+                    w_dir = trim_dir.width
+                    h_dir = trim_dir.height
+                else:
+                    trim_dir = None
+                    w_dir = w_ref
+                    h_dir = h_ref
+
+                nova = out.new_page(width=largura_pt, height=altura_pt)
+
+                if sangria_pt > 0:
+                    y_esq, cabe_esq = calcular_y_com_sangria(altura_pt, h_esq, sangria_pt)
+                    y_dir, cabe_dir = calcular_y_com_sangria(altura_pt, h_dir, sangria_pt)
+                    sangria_aplicar_esq = cabe_esq and page_esq is not None
+                    sangria_aplicar_dir = cabe_dir and page_dir is not None
+                else:
+                    y_esq = (altura_pt - h_esq) / 2
+                    y_dir = (altura_pt - h_dir) / 2
+                    sangria_aplicar_esq = sangria_aplicar_dir = False
+
+                largura_total = w_esq + w_dir + espaco_pt + 2 * sangria_pt
+                x_inicio = (largura_pt - largura_total) / 2
+
+                x1 = x_inicio + sangria_pt
+                destino1 = fitz.Rect(x1, y_esq, x1 + w_esq, y_esq + h_esq)
+
+                x2 = x1 + w_esq + espaco_pt
+                destino2 = fitz.Rect(x2, y_dir, x2 + w_dir, y_dir + h_dir)
+                destino1, destino2 = posicionar(nova, destino1, destino2)
+
+                if page_esq and pagina_tem_conteudo(page_esq):
+                    try:
+                        nova.show_pdf_page(destino1, doc, idx_esq - 1, clip=trim_esq)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova, destino1, f"{idx_esq}/{total} {nome}"
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_esq))
+                elif page_esq is None:
+                    pass
+                else:
+                    paginas_vazias.append(str(idx_esq))
+
+                if page_dir and pagina_tem_conteudo(page_dir):
+                    try:
+                        nova.show_pdf_page(destino2, doc, idx_dir - 1, clip=trim_dir)
+                        if opcoes.identificacao:
+                            adicionar_identificacao_gprint(pendentes, nova, destino2, f"{idx_dir}/{total} {nome}"
+                            )
+                    except Exception:
+                        paginas_vazias.append(str(idx_dir))
+                elif page_dir is None:
+                    pass
+                else:
+                    paginas_vazias.append(str(idx_dir))
+
+                if sangria_pt > 0:
+                    if page_esq and pagina_tem_conteudo(page_esq) and sangria_aplicar_esq:
+                        aplicar_sangria_espelhada_externa(page_esq, nova, trim_esq, destino1, sangria_pt,
+                                                          bordas=['top', 'bottom', 'left'])
+                    if page_dir and pagina_tem_conteudo(page_dir) and sangria_aplicar_dir:
+                        aplicar_sangria_espelhada_externa(page_dir, nova, trim_dir, destino2, sangria_pt,
+                                                          bordas=['top', 'bottom', 'right'])
+
+                    bleed_total = fitz.Rect(
+                        destino1.x0 - sangria_pt,
+                        min(destino1.y0, destino2.y0) - sangria_pt,
+                        destino2.x1 + sangria_pt,
+                        max(destino1.y1, destino2.y1) + sangria_pt
+                    )
+                    if bleed_total.width > 0 and bleed_total.height > 0:
+                        definir_caixa_folha(nova, bleed_total, sangria=True)
+
+                definir_caixa_folha(nova, destino1)
+
+                if marcas is not None:
+                    if espaco_pt > 0:
+                        pass
+                    else:
+                        desenhar_marcas(nova, destino1, marcas, lado='esquerda')
+                        desenhar_marcas(nova, destino2, marcas, lado='direita')
+                        x_centro = destino1.x1
+                        desenhar_marca_central_vertical(nova, x_centro, destino1.y0, destino1.y1,
+                                                        marcas)
+
+                if progresso is not None:
+                    progresso(i + 1)
+
+        aplicar_identificacoes_gprint(out, pendentes, opcoes.marca_personalizada)
+
+
+    def ler_numero(campo, rotulo, minimo=None, maximo=None):
+        try:
+            valor = float(str(campo.get() if isinstance(campo, tk.Variable) else campo).strip().replace(",", "."))
+        except ValueError:
+            raise ValueError(f"Informe um número válido em {rotulo}.") from None
+        if not math.isfinite(valor):
+            raise ValueError(f"Informe um número válido em {rotulo}.")
+        if minimo is not None and valor < minimo:
+            raise ValueError(f"{rotulo} deve ser de pelo menos {minimo:g}.")
+        if maximo is not None and valor > maximo:
+            raise ValueError(f"{rotulo} deve ser de até {maximo:g}.")
+        return valor
+
+
+    def ler_lombada(campos=None):
+        valor = campos.__getitem__ if campos is not None else lambda chave: variaveis[chave].get()
+        if valor("lombada_manual_var"):
+            return ler_numero(valor("lombada_valor_var"), "Lombada manual (mm)", 0.01)
+        try:
+            paginas = int(valor("lombada_paginas_var"))
+            return calcular_lombada_mm(paginas, valor("lombada_papel_var"))
+        except (ValueError, OverflowError):
+            raise ValueError("Informe uma quantidade inteira e positiva de páginas do miolo.") from None
+
+
+    def ler_capa(campos=None):
+        valor = campos.__getitem__ if campos is not None else lambda chave: variaveis[chave].get()
+        lombada = ler_lombada(campos)
+        orelha = ler_numero(valor("capa_orelha_mm_var"), "Largura da orelha (mm)", 0.01) if valor("capa_orelha_var") else 0
+        lados = valor("capa_orelha_lados_var")
+        formato = None
+        unidade = MM
+        if valor("capa_usar_medida_var"):
+            unidade = PT_POR_MM
+            largura = ler_numero(valor("livro_largura_var"), "Largura do livro (mm)", 0.01)
+            altura = ler_numero(valor("livro_altura_var"), "Altura do livro (mm)", 0.01)
+            formato = (largura * unidade, altura * unidade)
+        return Capa(
+            lombada=lombada * unidade,
+            orelha_esquerda=orelha * unidade if lados in ("Ambos", "Esquerdo") else 0,
+            orelha_direita=orelha * unidade if lados in ("Ambos", "Direito") else 0,
+            marcas_de_dobra=valor("capa_marcas_dobra_var"),
+            formato_livro=formato,
+            ajustes_apara=previa.ajustes_apara.copy() if formato and campos is None else None,
+        )
+
+
+    def ler_marca_personalizada(incluir=None):
+        if incluir is None:
+            incluir = marcas_dagua_var.get()
+        if not incluir or marca_modo_var.get() != "Personalizar":
+            return None
+        texto = marca_texto_var.get().strip()
+        if not texto:
+            raise ValueError("Informe o texto da marca d’água personalizada.")
+        return MarcaDagua(
+            texto, ler_numero(marca_tamanho_var, "Tamanho da fonte (pt)", 1),
+            marca_horizontal_var.get(), marca_vertical_var.get(),
+        )
+
+
+    def ler_opcoes(incluir_marca=None, campos=None):
+        valor = campos.__getitem__ if campos is not None else lambda chave: variaveis[chave].get()
+        montagem = valor("montagem_var")
+        montagem = MONTAGENS_ANTIGAS.get(montagem, montagem)
+        formato = valor("formato_var")
+        margem = MARGEM_BRANCA_AUTO_PADRAO_MM
+        largura = altura = None
+        if formato == "Automático":
+            margem = ler_numero(valor("margem_var"), "Área branca (mm)", MARGEM_BRANCA_AUTO_PADRAO_MM)
+        elif formato == "Personalizado":
+            largura = ler_numero(valor("largura_var"), "Largura (mm)", 1) * MM
+            altura = ler_numero(valor("altura_var"), "Altura (mm)", 1) * MM
+        else:
+            unidade = PT_POR_MM if formato in FORMATOS_CAPA_GRANDES else MM
+            largura, altura = (medida * unidade for medida in PAPER_SIZES[formato])
+
+        espaco = ler_numero(valor("espaco_var"), "Espaço entre páginas (mm)", 0) if montagem in MONTAGENS_COM_ESPACO else 0
+        sangria = ler_numero(valor("sangria_mm_var"), "Sangria (mm)", 1, 5) if valor("sangria_var") else 0
+        capa = ler_capa(campos) if montagem == MONTAGEM_CAPA else None
+        marcas_externas = valor("marcas_var")
+        marcas = None
+        if marcas_externas or (capa and capa.marcas_de_dobra):
+            traco = ler_numero(valor("traco_var"), "Comprimento (mm)", 1, 3)
+            recuo = ler_numero(valor("recuo_var"), "Recuo da apara (mm)", 0, 3)
+            espessura = ler_numero(valor("espessura_var"), "Espessura (pt)", 0.25, 1)
+            marcas = MarcasCorte((traco + recuo) * MM, recuo * MM, espessura)
+        incluir_marca = bool(incluir_marca)
+        return OpcoesMontagem(
+            montagem=montagem,
+            manter_tamanho_original=(campos.get("manter_tamanho_original_var", True)
+                                     if campos is not None else manter_tamanho_original_var.get()),
+            base_imposicao=campos.get("base_imposicao_var",BASES_IMPOSICAO[0]) if campos is not None else base_imposicao_var.get(),
+            orientacao=ORIENTACOES[0] if valor("orientacao_var") == "Do formato" else valor("orientacao_var"),
+            giro=ler_numero(campos.get("giro_var","0") if campos is not None else giro_var.get(),"Giro") % 360,
+            girar_cartao=valor("girar_cartao_var"),
+            largura=largura,
+            altura=altura,
+            margem_auto=margem * MM,
+            espaco=espaco * MM,
+            sangria=sangria * MM,
+            marcas=marcas,
+            identificacao=incluir_marca,
+            alinhamento_x=valor("alinhamento_x_var"),
+            alinhamento_y=valor("alinhamento_y_var"),
+            deslocamento_x=ler_numero(valor("deslocamento_x_var"), "Deslocamento X (mm)") * MM,
+            deslocamento_y=ler_numero(valor("deslocamento_y_var"), "Deslocamento Y (mm)") * MM,
+            capa=capa,
+            marcas_externas=marcas_externas,
+            marca_personalizada=ler_marca_personalizada(incluir_marca) if campos is None else None,
+        )
+
+
+    def desenhar_pagina_canvas(canvas, pagina, zoom):
+        largura, altura = canvas.winfo_width(), canvas.winfo_height()
+        if min(largura, altura) <= 24:
+            return None
+        folha = pagina.rect
+        encaixe = min((largura - 24) / folha.width, (altura - 24) / folha.height)
+        escala = min(encaixe * zoom, 3200 / max(folha.width, folha.height))
+        pix = pagina.get_pixmap(matrix=fitz.Matrix(escala, escala), colorspace=fitz.csRGB)
+        imagem = tk.PhotoImage(master=canvas, data=pix.tobytes("ppm"), format="ppm")
+        x = max(12, (largura - pix.width) // 2)
+        y = max(12, (altura - pix.height) // 2)
+        canvas.delete("all")
+        canvas.create_image(x, y, image=imagem, anchor="nw")
+        regiao = (0, 0, max(largura, pix.width + 24), max(altura, pix.height + 24))
+        canvas.configure(scrollregion=regiao)
+        if zoom <= 1:
+            canvas.xview_moveto(0)
+            canvas.yview_moveto(0)
+        return imagem, escala, x, y
+
+
+    def adicionar_barra_automatica(pai, visual, eixo, *, row, column):
+        vertical = eixo == "y"
+        barra = ttk.Scrollbar(pai, orient="vertical" if vertical else "horizontal",
+                              command=visual.yview if vertical else visual.xview)
+        barra.grid(row=row, column=column, sticky="ns" if vertical else "ew")
+        barra.grid_remove()
+
+        def atualizar(inicio, fim):
+            barra.set(inicio, fim)
+            precisa_rolar = float(inicio) > 0 or float(fim) < 1
+            if precisa_rolar and not barra.winfo_manager():
+                barra.grid()
+            elif not precisa_rolar and barra.winfo_manager():
+                barra.grid_remove()
+
+        visual.configure(**{f"{eixo}scrollcommand": atualizar})
+
+
+    def vincular_zoom_roda(canvas, alterar_zoom):
+        def ao_rolar(evento):
+            botao = getattr(evento, "num", None)
+            if botao == 4 or evento.delta > 0:
+                alterar_zoom(1)
+            elif botao == 5 or evento.delta < 0:
+                alterar_zoom(-1)
+            return "break"
+
+        for evento in ("<Control-MouseWheel>", "<Control-Button-4>", "<Control-Button-5>"):
+            canvas.bind(evento, ao_rolar)
+
+
+    COR_GUIA_APARA = "#2563EB"
+    COR_GUIA_SANGRIA = "#D12B68"
+    LEGENDA_GUIAS = "Azul · Apara     Rosa · Sangria"
+
+
+    def desenhar_referencia_canvas(canvas, area, escala, x, y, cor):
+        if not area.is_empty:
+            canvas.create_rectangle(x + area.x0*escala, y + area.y0*escala,
+                                    x + area.x1*escala, y + area.y1*escala,
+                                    outline=cor, dash=(5, 3), width=2, tags="aparas")
+
+
+    def desenhar_sangria_canvas(canvas, pagina, escala, x, y):
+        tipo, _ = pagina.parent.xref_get_key(pagina.xref, "BleedBox")
+        if tipo != "null":
+            area = pagina.bleedbox & pagina.rect
+            desenhar_referencia_canvas(canvas, area, escala, x, y, COR_GUIA_SANGRIA)
+
+
+    def ponto_da_pagina(canvas, evento, escala, x, y):
+        return fitz.Point((canvas.canvasx(evento.x) - x) / escala, (canvas.canvasy(evento.y) - y) / escala)
+
+
+    class EditorAparaCapa:
+        def __init__(self, janela, pagina, capa, origem, salvar):
+            self.janela = janela
+            self.pagina = pagina
+            self.capa = capa
+            self.salvar = salvar
+            self.area = apara_visual_capa(pagina, capa, origem)
+            self.escala = 0
+            self.zoom = 1
+            self.arraste = None
+            self.x_mm = tk.StringVar()
+            self.y_mm = tk.StringVar()
+            self.mensagem = tk.StringVar()
+
+            janela.title(f"Ajustar apara da capa — face {pagina.number + 1}")
+            janela.transient(root)
+            janela.geometry(f"{min(1000, janela.winfo_screenwidth() - 60)}x{min(680, janela.winfo_screenheight() - 100)}")
+            janela.minsize(520, 340)
+            janela.columnconfigure(0, weight=1)
+            janela.rowconfigure(1, weight=1)
+            ttk.Label(janela, text="Arraste a apara sobre a arte ou informe a posição X e Y.").grid(
+                row=0, column=0, sticky="w", padx=12, pady=8)
+            area = ttk.Frame(janela)
+            area.grid(row=1, column=0, sticky="nsew", padx=12)
+            area.columnconfigure(0, weight=1)
+            area.rowconfigure(0, weight=1)
+            self.canvas = tk.Canvas(area, background="#DEE6F0", highlightthickness=0, cursor="fleur")
+            self.canvas.grid(row=0, column=0, sticky="nsew")
+            adicionar_barra_automatica(area, self.canvas, "y", row=0, column=1)
+            adicionar_barra_automatica(area, self.canvas, "x", row=1, column=0)
+            self.canvas.bind("<Configure>", self.exibir_arte)
+            vincular_zoom_roda(self.canvas, lambda direcao: self.alterar_zoom(1.5 ** direcao))
+            self.canvas.bind("<ButtonPress-1>", self.iniciar_arraste)
+            self.canvas.bind("<B1-Motion>", self.mover)
+            self.canvas.bind("<ButtonRelease-1>", lambda _evento: setattr(self, "arraste", None))
+
+            controles = ttk.Frame(janela, padding=(12, 8))
+            controles.grid(row=2, column=0, sticky="ew")
+            for coluna, (texto, variavel) in enumerate((("X (mm)", self.x_mm), ("Y (mm)", self.y_mm))):
+                ttk.Label(controles, text=texto).grid(row=0, column=coluna * 2, padx=(0, 4))
+                entrada = ttk.Entry(controles, textvariable=variavel, width=8)
+                entrada.grid(row=0, column=coluna * 2 + 1, padx=(0, 12))
+                entrada.bind("<Return>", self.aplicar_coordenadas)
+            ttk.Button(controles, text="Mover", command=self.aplicar_coordenadas).grid(row=0, column=4)
+            ttk.Button(controles, text="Restaurar posição inicial", command=self.restaurar).grid(row=0, column=5, padx=(6, 0))
+            ferramentas = ttk.Frame(controles)
+            ferramentas.grid(row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
+            for simbolo, dx, dy in (("←", -1, 0), ("→", 1, 0), ("↑", 0, -1), ("↓", 0, 1)):
+                ttk.Button(ferramentas, text=simbolo, width=3,
+                           command=lambda x=dx, y=dy: self.mover_mm(x, y)).pack(side="left", padx=(0, 3))
+            ttk.Label(ferramentas, text="1 mm").pack(side="left", padx=(2, 12))
+            ttk.Button(ferramentas, text="-", width=3, command=lambda: self.alterar_zoom(1 / 1.5)).pack(side="left")
+            ttk.Button(ferramentas, text="+", width=3, command=lambda: self.alterar_zoom(1.5)).pack(side="left", padx=3)
+            ttk.Button(ferramentas, text="Ajustar à janela", command=lambda: self.definir_zoom(1)).pack(side="left")
+            ttk.Label(controles, textvariable=self.mensagem, foreground="#B91C1C", wraplength=465).grid(
+                row=2, column=0, columnspan=6, sticky="w", pady=(4, 0))
+
+            botoes = ttk.Frame(janela, padding=(12, 0, 12, 10))
+            botoes.grid(row=3, column=0, sticky="ew")
+            ttk.Button(botoes, text="Aplicar apara", command=self.confirmar).pack(side="right")
+            ttk.Button(botoes, text="Cancelar", command=janela.destroy).pack(side="right", padx=(0, 8))
+            janela.bind("<Escape>", lambda _evento: janela.destroy())
+            self.atualizar_coordenadas()
+
+        def exibir_arte(self, _evento=None):
+            resultado = desenhar_pagina_canvas(self.canvas, self.pagina, self.zoom)
+            if resultado is not None:
+                self.imagem, self.escala, self.tela_x, self.tela_y = resultado
+                self.desenhar_apara()
+
+        def alterar_zoom(self, fator):
+            self.definir_zoom(self.zoom * fator)
+
+        def definir_zoom(self, zoom):
+            self.zoom = max(1, min(5, zoom))
+            self.exibir_arte()
+
+        def mover_mm(self, dx, dy):
+            if self.aplicar_coordenadas():
+                x = self.area.x0 + dx * PT_POR_MM
+                y = self.area.y0 + dy * PT_POR_MM
+                self.area = apara_visual_capa(self.pagina, self.capa, (x, y))
+                self.atualizar_coordenadas()
+
+        def desenhar_apara(self):
+            if not self.escala:
+                return
+            self.canvas.delete("aparas")
+            a = self.area
+            x0, x1 = (self.tela_x + x * self.escala for x in (a.x0, a.x1))
+            y0, y1 = (self.tela_y + y * self.escala for y in (a.y0, a.y1))
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#FFFFFF", width=3, tags="aparas")
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#2563EB", width=2, dash=(5, 3), tags="aparas")
+            for tipo, vinco in self.capa.vincos(a):
+                x = self.tela_x + vinco * self.escala
+                cor = "#A21CAF" if tipo == "lombada" else "#BE5108"
+                self.canvas.create_line(x, y0, x, y1, fill=cor, width=2, dash=(5, 3), tags="aparas")
+
+        def atualizar_coordenadas(self):
+            self.x_mm.set(f"{self.area.x0 / PT_POR_MM:.3f}".replace(".", ","))
+            self.y_mm.set(f"{self.area.y0 / PT_POR_MM:.3f}".replace(".", ","))
+            self.coordenadas_exibidas = (self.x_mm.get(), self.y_mm.get())
+            self.mensagem.set("")
+            self.desenhar_apara()
+
+        def iniciar_arraste(self, evento):
+            if not self.escala:
+                return
+            x, y = ponto_da_pagina(self.canvas, evento, self.escala, self.tela_x, self.tela_y)
+            if self.area.contains(fitz.Point(x, y)):
+                self.arraste = x - self.area.x0, y - self.area.y0
+
+        def mover(self, evento):
+            if self.arraste is not None:
+                x, y = ponto_da_pagina(self.canvas, evento, self.escala, self.tela_x, self.tela_y)
+                self.area = apara_visual_capa(self.pagina, self.capa, (x - self.arraste[0], y - self.arraste[1]))
+                self.atualizar_coordenadas()
+
+        def aplicar_coordenadas(self, _evento=None):
+            if (self.x_mm.get(), self.y_mm.get()) == self.coordenadas_exibidas:
+                return True
+            try:
+                x = ler_numero(self.x_mm, "X da apara", 0) * PT_POR_MM
+                y = ler_numero(self.y_mm, "Y da apara", 0) * PT_POR_MM
+                if x + self.area.width > self.pagina.rect.width + 0.02 or y + self.area.height > self.pagina.rect.height + 0.02:
+                    raise ValueError("A posição informada deixa a apara fora da arte.")
+            except ValueError as erro:
+                self.mensagem.set(str(erro))
+                return False
+            self.area = apara_visual_capa(self.pagina, self.capa, (x, y))
+            self.atualizar_coordenadas()
+            return True
+
+        def restaurar(self):
+            self.area = apara_visual_capa(self.pagina, self.capa)
+            self.atualizar_coordenadas()
+
+        def confirmar(self):
+            if self.aplicar_coordenadas():
+                self.salvar((self.area.x0, self.area.y0))
+                self.janela.destroy()
+
+
+    def formatar_cotas_guias(aparas, capa=None, vincos=()):
+        unidade = PT_POR_MM if capa and capa.formato_livro else MM
+
+        def mm(valor):
+            return f"{valor / unidade:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+
+        dimensoes = [f"{mm(area.width)} × {mm(area.height)} mm" for area in aparas]
+        if capa:
+            apara = aparas[0]
+            limites = [apara.x0, *(x for _, x in vincos), apara.x1]
+            nomes = ["Contracapa", "Lombada", "Capa"]
+            if capa.orelha_esquerda:
+                nomes.insert(0, "Orelha E")
+            if capa.orelha_direita:
+                nomes.append("Orelha D")
+            trechos = [f"{nome} {mm(fim - inicio)}" for nome, inicio, fim in zip(nomes, limites, limites[1:])]
+            return f"Apara aberta {dimensoes[0]}\n" + "  |  ".join(trechos) + " mm"
+
+        if len(aparas) == 1:
+            return f"Apara {dimensoes[0]}"
+        if len(aparas) > 2:
+            return f"{len(aparas)} peças na folha · Apara {dimensoes[0]}"
+        esquerda, direita = aparas
+        texto = f"Apara E {dimensoes[0]}  |  Apara D {dimensoes[1]}"
+        vao = direita.x0 - esquerda.x1
+        return f"{texto}  |  Vão {mm(vao)} mm" if vao > 0.02 else texto
+
+
+    def criar_documento_amostra(quantidade, dimensoes, com_apara=False):
+        largura, altura = dimensoes
+        margem = min(largura, altura) * 0.09
+        if margem < 10:
+            raise ValueError("As dimensões da amostra são pequenas demais.")
+        documento = fitz.open()
+        for indice in range(quantidade):
+            pagina = documento.new_page(width=largura, height=altura)
+            moldura = pagina.rect + (margem, margem, -margem, -margem)
+            pagina.draw_rect(moldura, color=(0.66, 0.74, 0.84))
+            if com_apara:
+                pagina.set_trimbox(moldura)
+            pagina.insert_text((margem + 7, margem + 19), "PÁGINA DE AMOSTRA", fontsize=9, color=(0.27, 0.38, 0.52))
+            centro = fitz.Rect(margem, altura * 0.39, largura - margem, altura * 0.67)
+            pagina.insert_textbox(centro, str(indice + 1), fontsize=min(66, margem * 1.25),
+                                  align=fitz.TEXT_ALIGN_CENTER, color=(0.16, 0.34, 0.57))
+        return documento
+
+
+    class PreviaMontagem:
+        def __init__(self, painel):
+            self.caminho = ""
+            self.selecao = ()
+            self.amostra_atual = None
+            self.chave_amostra = None
+            self.face = 0
+            self.total = 0
+            self.zoom = 1
+            self.documento = None
+            self.imagem = None
+            self.agendamento = None
+            self.agendamento_visual = None
+            self.temporarios = None
+            self.chave_compressao = None
+            self.chave_foto = None
+            self.guias = tk.BooleanVar(value=True)
+            self.ajustes_apara = {}
+            self.original_var = tk.BooleanVar(value=False)
+            self.regua_var = tk.BooleanVar(value=False)
+            self.tipo_medicao = tk.StringVar(value="Horizontal")
+            self.exibindo_original = False
+            self.pontos_regua = []
+
+            painel.columnconfigure(0, weight=1)
+            painel.rowconfigure(1, weight=1)
+            painel.rowconfigure(2, weight=0)
+            barra_arquivo = ttk.Frame(painel)
+            barra_arquivo.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            self.arquivo = ttk.Label(barra_arquivo, text="Prévia simulada")
+            self.arquivo.pack(side="left", fill="x", expand=True)
+            self.voltar_amostra = ttk.Button(barra_arquivo, text="Voltar à amostra", command=self.usar_amostra)
+            self.voltar_amostra.pack(side="right")
+            self.voltar_amostra.state(["disabled"])
+            self.navegador = ttk.Frame(barra_arquivo)
+            self.indice_arquivo = 0
+            self.ant_pdf = ttk.Button(self.navegador, text="‹", width=3,
+                command=lambda: self.ver_arquivo(self.indice_arquivo - 1))
+            self.ant_pdf.pack(side="left")
+            self.prox_pdf = ttk.Button(self.navegador, text="›", width=3,
+                command=lambda: self.ver_arquivo(self.indice_arquivo + 1))
+            self.prox_pdf.pack(side="right")
+            self.lista_pdf = ttk.Combobox(self.navegador, state="readonly", width=20, height=12)
+            self.lista_pdf.pack(side="left", fill="x", expand=True, padx=4)
+            self.lista_pdf.bind("<<ComboboxSelected>>", lambda e: self.ver_arquivo(self.lista_pdf.current()))
+            area = ttk.Frame(painel)
+            area.grid(row=1, column=0, sticky="nsew")
+            area.columnconfigure(0, weight=1)
+            area.rowconfigure(0, weight=1)
+            self.canvas = tk.Canvas(area, background="#DEE6F0", highlightthickness=0)
+            self.canvas.grid(row=0, column=0, sticky="nsew")
+            adicionar_barra_automatica(area, self.canvas, "y", row=0, column=1)
+            adicionar_barra_automatica(area, self.canvas, "x", row=1, column=0)
+            self.canvas.bind("<Configure>", self.agendar_desenho)
+            vincular_zoom_roda(self.canvas, lambda direcao: self.alterar_zoom(1.5 ** direcao))
+            self.canvas.bind("<Button-1>", self.marcar_medida)
+            self.canvas.bind("<Motion>", self.prever_medida)
+            self.canvas.bind("<Leave>", lambda _evento: self.desenhar_medicao())
+
+            rodape = ttk.Frame(painel)
+            rodape.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+            navegacao = ttk.Frame(rodape)
+            navegacao.pack(fill="x")
+            self.inicio = ttk.Button(navegacao, text="<<", width=3, command=lambda: self.ir_para(0))
+            self.anterior = ttk.Button(navegacao, text="<", width=3, command=lambda: self.ir_para(self.face - 1))
+            self.seguinte = ttk.Button(navegacao, text=">", width=3, command=lambda: self.ir_para(self.face + 1))
+            self.ultima = ttk.Button(navegacao, text=">>", width=3, command=lambda: self.ir_para(self.total - 1))
+            for controle in (self.inicio, self.anterior):
+                controle.pack(side="left", padx=(0, 3))
+            self.pagina_digitada = tk.StringVar()
+            ttk.Label(navegacao, text="Face").pack(side="left", padx=(0, 4))
+            self.campo_pagina = ttk.Entry(navegacao, textvariable=self.pagina_digitada, width=5, justify="right")
+            self.campo_pagina.pack(side="left")
+            self.campo_pagina.bind("<Return>", self.ir_para_pagina_digitada)
+            self.contador = ttk.Label(navegacao, text="/ —")
+            self.contador.pack(side="left", padx=(4, 6))
+            self.ir_pagina = ttk.Button(navegacao, text="Ir", width=2, command=self.ir_para_pagina_digitada)
+            for controle in (self.ir_pagina, self.seguinte, self.ultima):
+                controle.pack(side="left", padx=(0, 3))
+            self.acoes_original = ttk.Frame(rodape)
+            self.ver_original = ttk.Checkbutton(self.acoes_original, text="Ver original", variable=self.original_var,
+                                                command=self.alternar_original)
+            self.ver_original.pack(side="left", padx=(0, 10))
+            self.regua = ttk.Checkbutton(self.acoes_original, text="Medir", variable=self.regua_var,
+                                         command=self.alternar_regua)
+            self.ferramentas = ferramentas = ttk.Frame(rodape)
+            ferramentas.pack(fill="x", pady=(6, 0))
+            self.reduzir = ttk.Button(ferramentas, text="-", width=3, command=lambda: self.alterar_zoom(1 / 1.5))
+            self.aumentar = ttk.Button(ferramentas, text="+", width=3, command=lambda: self.alterar_zoom(1.5))
+            self.ajustar = ttk.Button(ferramentas, text="Ajustar à janela", command=self.ajustar_zoom)
+            self.ver_guias = ttk.Checkbutton(ferramentas, text="Guias de apara e sangria", variable=self.guias,
+                                              command=self.desenhar_guias)
+            for controle in (self.reduzir, self.aumentar, self.ajustar, self.ver_guias):
+                controle.pack(side="left", padx=(0, 5))
+            self.controles_amostra = ttk.Frame(rodape)
+            self.controles_amostra.pack(fill="x", pady=(6, 0))
+            self.paginas_amostra = tk.StringVar(value="100")
+            self.formato_amostra = tk.StringVar(value=FORMATO_AMOSTRA_PADRAO)
+            ttk.Label(self.controles_amostra, text="Páginas da amostra").pack(side="left")
+            ttk.Spinbox(self.controles_amostra, from_=1, to=5000, width=6,
+                        textvariable=self.paginas_amostra).pack(side="left", padx=(5, 12))
+            ttk.Label(self.controles_amostra, text="Formato de origem").pack(side="left")
+            ttk.Combobox(self.controles_amostra, values=tuple(FORMATOS_AMOSTRA), width=13, state="readonly",
+                         textvariable=self.formato_amostra).pack(side="left", padx=5)
+            for variavel in (self.paginas_amostra, self.formato_amostra):
+                variavel.trace_add("write", self.agendar)
+            self.detalhes = ttk.Label(rodape, foreground="#536781", wraplength=400)
+            self.detalhes.pack(fill="x", pady=(6, 0))
+            self.cotas = ttk.Label(rodape, foreground="#17478E", wraplength=360)
+            self.controles_medicao = ttk.Frame(rodape)
+            ttk.Label(self.controles_medicao, text="Tipo").pack(side="left", padx=(0, 4))
+            seletor = ttk.Combobox(self.controles_medicao, textvariable=self.tipo_medicao,
+                                  values=("Horizontal", "Vertical", "Livre"), state="readonly", width=10)
+            seletor.pack(side="left", padx=(0, 8))
+            seletor.bind("<<ComboboxSelected>>", lambda _evento: self.desenhar_medicao())
+            self.medicao = ttk.Label(self.controles_medicao, foreground="#17478E", wraplength=240)
+            self.medicao.pack(side="left", fill="x", expand=True)
+            self.atualizar_botoes()
+
+        def escolher_pdf(self):
+            caminhos = filedialog.askopenfilenames(parent=root, title="Escolher PDFs ou imagens", filetypes=FILTROS_ENTRADA)
+            if not caminhos:
+                return False
+            caminho = caminhos[0]
+            try:
+                with fitz.open(self.origem_original(caminho)) as entrada:
+                    validar_pdf(entrada)
+            except Exception as erro:
+                messagebox.showerror("Abrir arquivo", str(erro), parent=root)
+                return False
+            if caminho != self.caminho:
+                self.ajustes_apara.clear()
+            self.selecao = tuple(caminhos)
+            self.voltar_amostra.state(["!disabled"])
+            self.controles_amostra.pack_forget()
+            self.arquivo.pack_forget()
+            self.navegador.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            self.lista_pdf.configure(values=[
+                f"{i}/{len(caminhos)} · {os.path.basename(arq)}"
+                for i, arq in enumerate(caminhos, 1)])
+            self.ver_arquivo(0)
+            return True
+
+        def reiniciar_visualizacao(self):
+            for evento in (self.agendamento, self.agendamento_visual):
+                if evento is not None:
+                    root.after_cancel(evento)
+            self.agendamento = self.agendamento_visual = None
+            self.limpar_documento()
+            self.zoom = 1
+            self.face = self.indice_pdf = self.total = 0
+            self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), self.canvas.winfo_height()))
+            self.canvas.xview_moveto(0)
+            self.canvas.yview_moveto(0)
+            self.pontos_regua.clear()
+            self.original_var.set(False)
+            self.exibindo_original = False
+            self.alternar_original()
+            self.atualizar_botoes()
+            self.detalhes.configure(text="Carregando prévia…")
+
+        def ver_arquivo(self, indice):
+            if not 0 <= indice < len(self.selecao):
+                return
+            self.indice_arquivo = indice
+            self.caminho = self.selecao[indice]
+            self.lista_pdf.current(indice)
+            self.ant_pdf.state(["disabled" if indice == 0 else "!disabled"])
+            self.prox_pdf.state(["disabled" if indice + 1 == len(self.selecao) else "!disabled"])
+            self.reiniciar_visualizacao()
+            status.configure(text=f"Prévia {indice + 1} de {len(self.selecao)} · {os.path.basename(self.caminho)}")
+
+        def usar_amostra(self):
+            self.navegador.pack_forget()
+            self.arquivo.pack(side="left", fill="x", expand=True)
+            self.lista_pdf.set("")
+            self.lista_pdf.configure(values=())
+            self.reiniciar_visualizacao()
+            self.caminho = ""
+            self.selecao = ()
+            self.ajustes_apara.clear()
+            self.original_var.set(False)
+            self.alternar_original()
+            self.face = 0
+            self.zoom = 1
+            self.arquivo.configure(text="Prévia simulada")
+            self.voltar_amostra.state(["disabled"])
+            self.controles_amostra.pack(fill="x", pady=(6, 0), before=self.detalhes)
+            status.configure(text="Escolha um PDF ou imagem para montar e salvar.")
+            self.agendar()
+
+        def obter_amostra(self, opcoes):
+            try:
+                quantidade = int(self.paginas_amostra.get())
+            except ValueError:
+                quantidade = 0
+            if not 1 <= quantidade <= 5000:
+                raise ValueError("Informe de 1 a 5.000 páginas para a amostra.")
+            medidas = FORMATOS_AMOSTRA[self.formato_amostra.get()]
+            dimensoes = tuple(mm * PT_POR_MM for mm in medidas)
+            if opcoes.capa:
+                if opcoes.capa.formato_livro:
+                    dimensoes = opcoes.capa.formato_aberto
+                else:
+                    largura, altura = dimensoes
+                    dimensoes = (2 * largura + opcoes.capa.lombada +
+                                 opcoes.capa.orelha_esquerda + opcoes.capa.orelha_direita, altura)
+            chave = (quantidade, dimensoes)
+            if self.chave_amostra != chave:
+                nova = criar_documento_amostra(quantidade, dimensoes)
+                if self.amostra_atual is not None:
+                    self.amostra_atual.close()
+                self.amostra_atual, self.chave_amostra = nova, chave
+            return self.amostra_atual
+
+        def ajustar_apara_capa(self):
+            if not self.caminho and not self.escolher_pdf():
+                return
+            janela = None
+            try:
+                capa = ler_capa()
+                with fitz.open(self.origem()) as entrada:
+                    validar_pdf(entrada)
+                    indice = min(self.face, len(entrada) - 1)
+                    pagina = entrada[indice]
+                    apara_visual_capa(pagina, capa, self.ajustes_apara.get(indice))
+                    janela = centralizar_ao_abrir(tk.Toplevel(root))
+
+                    def aplicar(origem):
+                        self.ajustes_apara[indice] = origem
+                        self.agendar()
+
+                    EditorAparaCapa(janela, pagina, capa, self.ajustes_apara.get(indice), aplicar)
+                    janela.grab_set()
+                    root.wait_window(janela)
+            except Exception as erro:
+                if janela is not None and janela.winfo_exists():
+                    janela.destroy()
+                messagebox.showerror("Ajuste de apara", str(erro), parent=root)
+
+        def origem_original(self, caminho):
+            if os.path.splitext(caminho)[1].lower() not in EXTENSOES_FOTO:
+                return caminho
+            dados = os.stat(caminho)
+            chave = (caminho, dados.st_size, dados.st_mtime_ns)
+            if self.temporarios is None:
+                self.temporarios = tempfile.TemporaryDirectory(prefix="montador_")
+            destino = os.path.join(self.temporarios.name, "foto.pdf")
+            if self.chave_foto != chave:
+                with abrir_documento_entrada(caminho) as documento:
+                    documento.save(destino + ".tmp")
+                os.replace(destino + ".tmp", destino)
+                self.chave_foto = chave
+            return destino
+
+        def origem(self, caminho=None):
+            caminho = caminho or self.caminho
+            if not comprimir_entrada_var.get():
+                return self.origem_original(caminho)
+            dados = os.stat(caminho)
+            resolucao = int(compressao_dpi_var.get())
+            chave = (caminho, dados.st_size, dados.st_mtime_ns, resolucao)
+            if self.temporarios is None:
+                self.temporarios = tempfile.TemporaryDirectory(prefix="montador_")
+            destino = os.path.join(self.temporarios.name, "entrada.pdf")
+            if self.chave_compressao != chave:
+                self.chave_compressao = None
+                self.detalhes.configure(text=f"Comprimindo PDF de entrada em {resolucao} DPI…")
+                root.update_idletasks()
+                comprimir_pdf(self.origem_original(caminho), destino, resolucao)
+                self.chave_compressao = chave
+            return destino
+
+        def agendar(self, *_args):
+            if self.agendamento is not None:
+                root.after_cancel(self.agendamento)
+            self.agendamento = root.after(220, self.atualizar)
+
+        def ir_para_pagina_digitada(self, _evento=None):
+            texto = self.pagina_digitada.get().strip()
+            try:
+                numero = int(texto)
+            except ValueError:
+                numero = 0
+            if 1 <= numero <= self.total:
+                self.ir_para(numero - 1)
+            elif self.total:
+                messagebox.showerror("Face inválida", f"Informe um número entre 1 e {self.total}.", parent=root)
+                self.campo_pagina.focus_set()
+                self.campo_pagina.selection_range(0, tk.END)
+
+        def ir_para(self, face):
+            self.face = max(0, min(face, self.total - 1))
+            self.pontos_regua.clear()
+            self.agendar()
+
+        def controles_capa(self, modo_capa):
+            if modo_capa:
+                self.acoes_original.pack(fill="x", before=self.ferramentas, pady=(6, 0))
+            else:
+                self.acoes_original.pack_forget()
+                self.original_var.set(False)
+                self.alternar_original()
+
+        def alternar_original(self):
+            if self.original_var.get():
+                self.regua.pack(side="left")
+            else:
+                self.regua.pack_forget()
+                self.regua_var.set(False)
+            self.alternar_regua()
+            self.agendar()
+
+        def alternar_regua(self):
+            self.pontos_regua.clear()
+            self.desenhar_medicao()
+
+        def regua_ativa(self):
+            return self.exibindo_original and self.imagem is not None and self.regua_var.get()
+
+        def ponto_medicao(self, evento):
+            if not self.regua_ativa():
+                return None
+            ponto = ponto_da_pagina(self.canvas, evento, self.escala, self.x_imagem, self.y_imagem)
+            return ponto if self.documento[self.indice_pdf].rect.contains(ponto) else None
+
+        def marcar_medida(self, evento):
+            ponto = self.ponto_medicao(evento)
+            if ponto is None:
+                return
+            if len(self.pontos_regua) == 2:
+                self.pontos_regua.clear()
+            self.pontos_regua.append(ponto)
+            self.desenhar_medicao()
+
+        def prever_medida(self, evento):
+            if len(self.pontos_regua) == 1 and self.regua_ativa():
+                self.desenhar_medicao(self.ponto_medicao(evento))
+
+        def desenhar_medicao(self, candidato=None):
+            self.canvas.delete("medicao")
+            if not self.regua_ativa():
+                self.controles_medicao.pack_forget()
+                self.canvas.configure(cursor="")
+                return
+            if not self.controles_medicao.winfo_manager():
+                self.canvas.configure(cursor="crosshair")
+                self.controles_medicao.pack(fill="x", pady=(4, 0))
+            pontos = self.pontos_regua.copy()
+            if len(pontos) == 1 and candidato is not None:
+                pontos.append(candidato)
+            if len(pontos) == 2:
+                a, b = pontos
+                tipo = self.tipo_medicao.get()
+                if tipo == "Horizontal":
+                    pontos[1] = fitz.Point(b.x, a.y)
+                elif tipo == "Vertical":
+                    pontos[1] = fitz.Point(a.x, b.y)
+
+            posicoes = [(self.x_imagem + p.x * self.escala, self.y_imagem + p.y * self.escala)
+                        for p in pontos]
+            texto = "Clique no primeiro ponto da medida."
+            if len(pontos) == 1:
+                texto = "Clique no segundo ponto da medida."
+            elif len(pontos) == 2:
+                a, b = pontos
+                dx, dy = abs(b.x - a.x), abs(b.y - a.y)
+                texto = (f"Distância {math.hypot(dx, dy) / PT_POR_MM:.2f} mm  |  "
+                         f"X {dx / PT_POR_MM:.2f} mm  |  Y {dy / PT_POR_MM:.2f} mm").replace(".", ",")
+                self.canvas.create_line(*posicoes[0], *posicoes[1], fill="#FFFFFF", width=4, tags="medicao")
+                self.canvas.create_line(*posicoes[0], *posicoes[1], fill="#1261D3", width=2, tags="medicao")
+            for x, y in posicoes:
+                self.canvas.create_oval(x - 3, y - 3, x + 3, y + 3,
+                                        outline="#FFFFFF", fill="#1261D3", tags="medicao")
+            self.medicao.configure(text=texto)
+
+        def atualizar(self):
+            self.agendamento = None
+            self.limpar_documento()
+            self.total = 0
+            self.exibindo_original = False
+            temporario = None
+            try:
+                if self.caminho and montagem_var.get() == MONTAGEM_CAPA and self.original_var.get():
+                    temporario = fitz.open(self.origem_original(self.caminho))
+                    validar_pdf(temporario)
+                    self.total = len(temporario)
+                    self.face = min(self.face, self.total - 1)
+                    self.indice_pdf = self.face
+                    self.documento, temporario = temporario, None
+                    self.exibindo_original = True
+                    caixa = self.documento[self.indice_pdf].rect
+                    dimensoes = f"{caixa.width / PT_POR_MM:.2f} × {caixa.height / PT_POR_MM:.2f} mm".replace(".", ",")
+                    self.detalhes.configure(text=f"PDF original  |  {dimensoes}")
+                    self.desenhar()
+                    return
+                opcoes = ler_opcoes()
+                aviso_marcas = ""
+                origem = fitz.open(self.origem()) if self.caminho else self.obter_amostra(opcoes)
+                with (origem if self.caminho else nullcontext(origem)) as entrada:
+                    validar_pdf(entrada)
+                    self.total = contar_faces(opcoes.montagem, len(entrada))
+                    self.face = min(self.face, self.total - 1)
+                    aparas = {}
+                    posicoes = {}
+                    if opcoes.marcas:
+                        opcoes.marcas.cortadas = set()
+                    temporario = fitz.open()
+                    nome = os.path.splitext(os.path.basename(self.caminho))[0] if self.caminho else "Livro_Exemplo"
+                    montar_documento(entrada, temporario, nome, opcoes, face=self.face, aparas=aparas, posicoes=posicoes)
+                    if marcas_individuais:
+                        indice = self.face % len(temporario)
+                        try:
+                            desenhar_marcas_configuradas(temporario[indice], ler_marcas_individuais(marcas_individuais),
+                                                         nome, self.face + 1, self.total)
+                        except (ValueError, RuntimeError) as erro:
+                            aviso_marcas = f"\nRevise as marcas d’água: {erro}"
+                self.indice_pdf = self.face % len(temporario)
+                self.documento = temporario
+                temporario = None
+                self.aparas = aparas[self.indice_pdf]
+                folha_atual = self.documento[self.indice_pdf].rect
+                matriz = fitz.Matrix(opcoes.giro)
+                deslocada = folha_atual * ~matriz
+                inversa = ~matriz * fitz.Matrix(1,0,0,1,-deslocada.x0,-deslocada.y0)
+                naturais = [r * inversa for r in self.aparas]
+                naturais,transformacao = aparas.get((self.indice_pdf,"geometria"),(naturais,~inversa))
+                inversa = ~transformacao
+                self.poligonos_apara = [[p*transformacao for p in (r.tl,r.tr,r.br,r.bl,r.tl)] for r in naturais]
+                capa = aparas.get("capa_ajustada", opcoes.capa)
+                self.vincos = capa.vincos(naturais[0]) if capa else []
+                self.segmentos_vinco = [(tipo,fitz.Point(x,naturais[0].y0)*~inversa,
+                                         fitz.Point(x,naturais[0].y1)*~inversa) for tipo,x in self.vincos]
+                cotas = formatar_cotas_guias(naturais if capa else self.aparas, capa, self.vincos)
+                self.cotas.configure(text=f"{LEGENDA_GUIAS}\n{cotas}")
+                self.ver_guias.configure(text="Guias de capa e sangria" if capa else "Guias de apara e sangria")
+                folha = self.documento[self.indice_pdf].rect
+                unidade_folha = PT_POR_MM if formato_var.get() in FORMATOS_CAPA_GRANDES else MM
+                medida = f"{folha.width / unidade_folha:.1f} × {folha.height / unidade_folha:.1f} mm".replace(".", ",")
+                if capa:
+                    apara = self.aparas[0]
+                    unidade = PT_POR_MM if capa.formato_livro else MM
+                    medida += (f"\nApara da capa {apara.width / unidade:.2f} × {apara.height / unidade:.2f} mm"
+                               f"  |  Lombada {capa.lombada / unidade:.2f} mm").replace(".", ",")
+                if "escala" in aparas:
+                    medida += f"\nEscala da arte: {aparas['escala']:.1%}".replace(".", ",")
+                if opcoes.montagem in MONTAGENS_DUPLEX:
+                    lado = "Frente" if self.face % 2 == 0 else "Verso"
+                    medida += f"  |  Folha {self.face // 2 + 1}  |  {lado}"
+                if opcoes.montagem == GRADES[1]:
+                    medida += "  |  " + resumo_cartoes(self.aparas)
+                elif opcoes.montagem == GRADES[0]:
+                    medida += f"  |  {len(self.aparas)} peças por folha"
+                if len(self.aparas) == 2 and opcoes.montagem in MONTAGENS_COM_ESPACO and opcoes.espaco > 0 and opcoes.sangria > 0:
+                    esquerda, direita = self.aparas
+                    largura_sangria = calcular_sangria_no_vao(esquerda, direita, opcoes.sangria)
+                    medida += f"\nSangria no vão até {largura_sangria / MM:.2f} mm por lado".replace(".", ",")
+                if opcoes.marcas and self.indice_pdf in opcoes.marcas.cortadas:
+                    medida += "\nParte das marcas fica fora da folha. Revise a área branca, o recuo ou o comprimento."
+                medida += resumo_deslocamento(opcoes, posicoes.get(self.indice_pdf), self.aparas, folha)
+                self.detalhes.configure(text=medida + aviso_marcas)
+                self.desenhar()
+            except Exception as erro:
+                self.limpar_documento()
+                self.detalhes.configure(text=f"Prévia indisponível. {erro}")
+            finally:
+                if temporario is not None:
+                    temporario.close()
+                self.atualizar_botoes()
+                self.desenhar_medicao()
+
+        def atualizar_botoes(self):
+            self.pagina_digitada.set(str(self.face + 1) if self.total else "")
+            self.contador.configure(text=f"/ {self.total}" if self.total else "/ —")
+            for controle, ativo in (
+                (self.campo_pagina, self.total > 0),
+                (self.ir_pagina, self.total > 0),
+                (self.inicio, self.total > 0 and self.face > 0),
+                (self.anterior, self.total > 0 and self.face > 0),
+                (self.seguinte, self.face + 1 < self.total),
+                (self.ultima, self.face + 1 < self.total),
+                (self.reduzir, self.documento is not None and self.zoom > 1),
+                (self.aumentar, self.documento is not None and self.zoom < 5),
+                (self.ajustar, self.documento is not None and self.zoom > 1),
+                (self.ver_guias, self.documento is not None and not self.exibindo_original),
+                (self.ver_original, bool(self.caminho)),
+                (self.regua, self.exibindo_original and self.documento is not None),
+            ):
+                controle.state(["!disabled"] if ativo else ["disabled"])
+
+        def alterar_zoom(self, fator):
+            self.zoom = max(1, min(5, self.zoom * fator))
+            self.desenhar()
+            self.atualizar_botoes()
+
+        def ajustar_zoom(self):
+            self.zoom = 1
+            self.desenhar()
+            self.atualizar_botoes()
+
+        def agendar_desenho(self, _event):
+            if self.agendamento_visual is not None:
+                root.after_cancel(self.agendamento_visual)
+            self.agendamento_visual = root.after(80, self.desenhar)
+
+        def desenhar(self):
+            if self.agendamento_visual is not None:
+                root.after_cancel(self.agendamento_visual)
+                self.agendamento_visual = None
+            if self.documento is None:
+                return
+            folha = self.documento[self.indice_pdf]
+            resultado = desenhar_pagina_canvas(self.canvas, folha, self.zoom)
+            if resultado is not None:
+                self.imagem, self.escala, self.x_imagem, self.y_imagem = resultado
+                self.desenhar_guias()
+                self.desenhar_medicao()
+
+        def desenhar_guias(self):
+            self.canvas.delete("aparas")
+            if self.imagem is None or self.exibindo_original or not self.guias.get():
+                self.cotas.pack_forget()
+                return
+            if not self.cotas.winfo_manager():
+                self.cotas.pack(fill="x", pady=(4, 0))
+            pagina = self.documento[self.indice_pdf]
+            desenhar_sangria_canvas(self.canvas, pagina, self.escala, self.x_imagem, self.y_imagem)
+            for pontos in self.poligonos_apara:
+                coords = [(self.x_imagem+p.x*self.escala,self.y_imagem+p.y*self.escala) for p in pontos]
+                self.canvas.create_line(*coords,fill=COR_GUIA_APARA,dash=(5,3),tags="aparas")
+            if self.vincos:
+                for tipo, a, b in self.segmentos_vinco:
+                    cor = "#A21CAF" if tipo == "lombada" else "#BE5108"
+                    self.canvas.create_line(self.x_imagem+a.x*self.escala,self.y_imagem+a.y*self.escala,
+                                            self.x_imagem+b.x*self.escala,self.y_imagem+b.y*self.escala,
+                                            fill=cor,dash=(5,3),width=2,tags="aparas")
+
+        def limpar_documento(self):
+            self.cotas.pack_forget()
+            self.canvas.delete("all")
+            self.canvas.configure(scrollregion=())
+            self.liberar_documento()
+
+        def liberar_documento(self):
+            self.imagem = None
+            if self.documento is not None:
+                self.documento.close()
+                self.documento = None
+
+        def fechar(self):
+            # Os controles filhos já foram destruídos pelo Tk.
+            for evento in (self.agendamento, self.agendamento_visual):
+                if evento is not None:
+                    try:
+                        root.after_cancel(evento)
+                    except (tk.TclError, ValueError):
+                        pass
+            self.agendamento = self.agendamento_visual = None
+            self.liberar_documento()
+            if self.amostra_atual is not None:
+                self.amostra_atual.close()
+                self.amostra_atual = None
+            if self.temporarios is not None:
+                self.temporarios.cleanup()
+                self.temporarios = None
+
+    def validar_pdf(doc):
+        if not doc.is_pdf or len(doc) == 0:
+            raise ValueError("Selecione um PDF com pelo menos uma página.")
+        if doc.needs_pass:
+            raise ValueError("O PDF está protegido por senha.")
+
+
+    def atualizar_progresso(valor):
+        progress_bar["value"] = valor
+        root.update_idletasks()
+
+
+    def montar_arquivo(caminho, saida, opcoes, marcas):
+        pasta = os.path.dirname(caminho)
+        nome = os.path.splitext(os.path.basename(caminho))[0]
+        temporario = None
+        try:
+            atualizar_progresso(0)
+            with fitz.open(previa.origem(caminho)) as doc, fitz.open() as out:
+                validar_pdf(doc)
+                total = contar_faces(opcoes.montagem, len(doc))
+                progress_bar["maximum"] = total // (2 if opcoes.montagem == MONTAGEM_DESLOCADA else 1)
+                montar_documento(doc, out, nome, opcoes, progresso=atualizar_progresso)
+                for numero, pagina in enumerate(out, 1):
+                    desenhar_marcas_configuradas(pagina, marcas, nome, numero, len(out))
+                fd, temporario = tempfile.mkstemp(prefix=".montador_", suffix=".pdf", dir=pasta)
+                os.close(fd)
+                with ExitStack() as recursos:
+                    acoes = [a for a,v in fechamento_individual.items() if v.get()]
+                    final = executar_fechamento(out, recursos, acoes)
+                    convertido = converter_saida(final,recursos,saida_individual["padrao"].get(),saida_individual["ps"].get(),saida_individual["icc"].get())
+                    if convertido is final:
+                        final.save(temporario, garbage=4, deflate=True, clean=True)
+                    else:
+                        shutil.copyfile(convertido.name,temporario)
+            os.replace(temporario, saida)
+        finally:
+            if temporario and os.path.exists(temporario):
+                os.unlink(temporario)
+
+    def processar():
+        if not app.permitir_trabalho():
+            return
+        if not previa.caminho and not previa.escolher_pdf():
+            return
+        caminhos = previa.selecao or (previa.caminho,)
+        try:
+            opcoes = ler_opcoes()
+            editor_marcas_individual.guardar_marca()
+            marcas = ler_marcas_individuais(marcas_individuais)
+        except Exception as erro:
+            messagebox.showerror("Configuração da montagem", str(erro), parent=root)
+            return
+        sufixo = sufixo_montagem(opcoes.montagem)
+        pasta_grupo = None
+        if agrupar_var.get():
+            pasta_grupo = filedialog.askdirectory(parent=root, title="Salvar PDF agrupado em…",
+                                                   initialdir=os.path.dirname(caminhos[0]))
+            if not pasta_grupo:
+                return
+        reservados = {os.path.normcase(os.path.abspath(c)) for c in caminhos}
+
+        def destino_livre(base):
+            destino = base + ".pdf"
+            numero = 2
+            while os.path.normcase(os.path.abspath(destino)) in reservados or os.path.exists(destino):
+                destino = f"{base}_{numero}.pdf"
+                numero += 1
+            return destino
+
+        saidas = []
+        falhas = []
+        for indice, caminho in enumerate(caminhos, 1):
+            status.configure(text=f"Montando {indice}/{len(caminhos)} · {os.path.basename(caminho)}")
+            try:
+                saida = destino_livre(os.path.splitext(caminho)[0] + "_montado_" + sufixo)
+                montar_arquivo(caminho, saida, opcoes, marcas)
+                saidas.append(saida)
+            except Exception as erro:
+                falhas.append(f"{os.path.basename(caminho)} — {erro}")
+        resumo = f"{len(saidas)} de {len(caminhos)} montados na pasta de origem."
+        if falhas:
+            status.configure(text=resumo)
+            aviso = "Agrupamento cancelado por falha na montagem." if pasta_grupo else ""
+            messagebox.showerror("Falhas na montagem", "\n".join([resumo, aviso, *falhas]), parent=root)
+            return
+        if pasta_grupo:
+            destino = destino_livre(os.path.join(pasta_grupo, "Agrupado_montado_" + sufixo))
+            status.configure(text="Agrupando PDFs…")
+            root.update_idletasks()
+            try:
+                with tempfile.TemporaryDirectory(dir=pasta_grupo) as pasta:
+                    temporario = os.path.join(pasta, "agrupado.pdf")
+                    with fitz.open() as grupo:
+                        for saida in saidas:
+                            with fitz.open(saida) as pdf:
+                                grupo.insert_pdf(pdf)
+                        grupo.save(temporario, garbage=3, deflate=True)
+                    os.replace(temporario, destino)
+                resumo += "\n" + destino
+            except Exception as erro:
+                messagebox.showerror("Falha ao agrupar", f"{resumo}\n{erro}", parent=root)
+                return
+        elif len(saidas) == 1:
+            resumo = "Salvo na pasta do original\n" + os.path.basename(saidas[0])
+        status.configure(text=resumo)
+        if messagebox.askyesno(
+            "Montagem concluída",
+            f"{resumo}\n\nDeseja limpar a área de montagem?\n"
+            "A seleção e a prévia serão limpas. Os arquivos salvos serão mantidos.",
+            parent=root, default="no"
+        ):
+            previa.usar_amostra()
+            previa.indice_arquivo = 0
+            progress_bar["value"] = 0
+
+
+
+    def atualizar_lombada(*_args):
+        if lombada_manual_var.get():
+            campos_lombada_automatica.grid_remove()
+            campos_lombada_manual.grid()
+        else:
+            campos_lombada_manual.grid_remove()
+            campos_lombada_automatica.grid()
+        try:
+            largura = ler_lombada()
+        except ValueError as erro:
+            lombada_resultado.configure(text=str(erro), foreground="#B91C1C")
+        else:
+            ajuste = "valor manual" if lombada_manual_var.get() else "+1 mm, mínimo 3 mm"
+            texto = f"Lombada {largura:.2f} mm  |  {ajuste}".replace(".", ",")
+            lombada_resultado.configure(text=texto, foreground="#17478E")
+
+
+    def atualizar_capa(*_args):
+        if capa_orelha_var.get():
+            frame_orelhas.grid()
+        else:
+            frame_orelhas.grid_remove()
+
+
+    def atualizar_medida_capa(*_args):
+        if not capa_usar_medida_var.get():
+            frame_medida_livro.grid_remove()
+            resumo_capa.grid_remove()
+            return
+        frame_medida_livro.grid()
+        resumo_capa.grid()
+        try:
+            largura, altura = ler_capa().formato_aberto
+        except ValueError as erro:
+            medida_aberta_label.configure(text=str(erro), foreground="#B91C1C")
+            ajustar_apara_btn.state(["disabled"])
+        else:
+            ajustar_apara_btn.state(["!disabled"])
+            medida = f"Apara aberta {largura / PT_POR_MM:.2f} × {altura / PT_POR_MM:.2f} mm".replace(".", ",")
+            medida_aberta_label.configure(text=medida, foreground="#17478E")
+
+
+    def on_montagem_change(*_args):
+        montagem = montagem_var.get()
+        if montagem in GRADES and not previa.caminho:
+            previa.formato_amostra.set("Cartão 90×50")
+        for controle in (label_espaco, entry_espaco):
+            if montagem in MONTAGENS_COM_ESPACO:
+                controle.grid()
+            else:
+                controle.grid_remove()
+        if montagem == GRADES[1]:
+            girar_cartao_check.grid()
+        else:
+            girar_cartao_check.grid_remove()
+        modo_capa = montagem == MONTAGEM_CAPA
+        for controle in (frame_capa, marcas_dobra_check):
+            if modo_capa:
+                controle.grid()
+            else:
+                controle.grid_remove()
+        if not modo_capa and abas_individuais.select() == str(secao_capa):
+            abas_individuais.select(secao_tipo)
+        if modo_capa:
+            abas_individuais.add(secao_capa)
+        else:
+            abas_individuais.hide(secao_capa)
+        atualizar_campos_marcas()
+        previa.controles_capa(modo_capa)
+
+
+    def controle_medida(pai, variavel, minimo, maximo, passo, permitir_digitar=False):
+        quadro = ttk.Frame(pai)
+
+        def mudar(delta):
+            try:
+                valor = ler_numero(variavel, "Medida")
+            except ValueError:
+                valor = minimo if math.isfinite(minimo) else 0
+            variavel.set(f"{min(maximo, max(minimo, valor + delta)):.2f}".rstrip("0").rstrip(".").replace(".", ","))
+
+        ttk.Entry(quadro, width=7 if permitir_digitar else 5, justify="right", textvariable=variavel,
+                  state="normal" if permitir_digitar else "readonly").pack(side="left")
+        ttk.Button(quadro, text="−", width=2, command=lambda: mudar(-passo)).pack(side="left")
+        ttk.Button(quadro, text="+", width=2, command=lambda: mudar(passo)).pack(side="left")
+        return quadro
+
+
+    @dataclass(frozen=True)
+    class MarcaConfigurada:
+        tipo: str
+        texto: str
+        horizontal: str
+        vertical: str
+        referencia: str
+        recuo: float
+        fonte: float
+        cor: tuple
+        largura: float
+        altura: float
+
+        aplicar_em: str = "Todas"
+        intervalos: tuple = ()
+        dx: float = 0
+        dy: float = 0
+        giro: float = 0
+
+        def inclui_pagina(self, numero):
+            if self.aplicar_em == "Pares":
+                return numero % 2 == 0
+            if self.aplicar_em == "Ímpares":
+                return numero % 2 == 1
+            if self.aplicar_em == "Específicas":
+                return any(inicio <= numero <= fim for inicio, fim in self.intervalos)
+            return True
+
+
+    def intervalos_da_marca(expressao):
+        intervalos = []
+        for trecho in re.split(r"[,;]", expressao):
+            partes = re.fullmatch(r"\s*([0-9]+)(?:\s*[-–]\s*([0-9]+))?\s*", trecho)
+            if partes:
+                inicio = int(partes[1])
+                fim = int(partes[2] or inicio)
+                if 0 < inicio <= fim:
+                    intervalos.append((inicio, fim))
+                    continue
+            raise ValueError("Páginas inválidas. Use números a partir de 1, por exemplo 10 ou 3, 11-20.")
+        return tuple(intervalos)
+
+
+    def desenhar_marca_configurada(pagina, marca, texto, area):
+        if marca.giro % 90:
+            with fitz.open() as camada:
+                folha = camada.new_page(width=area.width,height=area.height)
+                local = replace(marca,giro=0,dx=0,dy=0,horizontal="Centro",vertical="Meio",recuo=0)
+                desenhar_marca_configurada(folha,local,texto,folha.rect)
+                clip = fitz.Rect()
+                for _,bbox in folha.get_bboxlog():
+                    clip |= fitz.Rect(bbox)
+                clip &= folha.rect
+                if clip.is_empty:
+                    return
+                caixa = clip * fitz.Matrix(marca.giro)
+                fx = ("Esquerda","Centro","Direita").index(marca.horizontal)/2
+                fy = ("Topo","Meio","Base").index(marca.vertical)/2
+                x = area.x0 + marca.dx + marca.recuo + fx*(area.width-caixa.width-2*marca.recuo)
+                y = area.y0 + marca.dy + marca.recuo + fy*(area.height-caixa.height-2*marca.recuo)
+                destino = fitz.Rect(x,y,x+caixa.width,y+caixa.height)
+                pagina.show_pdf_page(destino,camada,0,clip=clip,rotate=-marca.giro)
+            return
+        if marca.giro or marca.dx or marca.dy:
+            # Desenha localmente na referência inversamente girada e posiciona
+            # a camada vetorial no PDF com a mesma escala.
+            w,h = area.width,area.height
+            angulo = marca.giro % 360
+            horizontal = ("Esquerda","Centro","Direita").index(marca.horizontal)
+            vertical = ("Topo","Meio","Base").index(marca.vertical)
+            for _ in range(int(angulo//90)):
+                horizontal,vertical = vertical,2-horizontal
+            if angulo % 180:
+                w,h = h,w
+            with fitz.open() as camada:
+                folha = camada.new_page(width=w,height=h)
+                local = replace(marca, giro=0, dx=0, dy=0,
+                                horizontal=("Esquerda","Centro","Direita")[horizontal],
+                                vertical=("Topo","Meio","Base")[vertical])
+                desenhar_marca_configurada(folha,local,texto,folha.rect)
+                destino = area + (marca.dx,marca.dy,marca.dx,marca.dy)
+                pagina.show_pdf_page(destino,camada,0,rotate=-angulo)
+            return
+        if marca.tipo == "Texto":
+            desenhar_marca_personalizada(pagina, area, MarcaDagua(
+                texto, marca.fonte, marca.horizontal, marca.vertical, marca.cor), 0, recuo=marca.recuo)
+            return
+        try:
+            from reportlab.graphics import renderPDF
+            from reportlab.graphics.barcode import createBarcodeDrawing
+        except ImportError:
+            raise ValueError("Para gerar QR Code e código de barras, instale reportlab (pip install reportlab).") from None
+
+        largura, altura, recuo = marca.largura, marca.altura, marca.recuo
+        sobra_x = area.width - largura - 2 * recuo
+        sobra_y = area.height - altura - 2 * recuo
+        if min(sobra_x, sobra_y) < 0:
+            raise ValueError(f"{marca.tipo} não cabe na área de referência. Reduza o tamanho ou o recuo.")
+        x = area.x0 + recuo + sobra_x * ("Esquerda", "Centro", "Direita").index(marca.horizontal) / 2
+        y = area.y0 + recuo + sobra_y * ("Topo", "Meio", "Base").index(marca.vertical) / 2
+        destino = fitz.Rect(x, y, x + largura, y + altura)
+        if marca.tipo == "QR Code":
+            desenho = createBarcodeDrawing("QR", value=texto, barWidth=largura, barHeight=altura,
+                                           barBorder=4, barLevel="M")
+        else:
+            if not texto.isascii() or not texto.isprintable():
+                raise ValueError("Code 128 aceita caracteres ASCII imprimíveis. Revise o conteúdo do código de barras.")
+            desenho = createBarcodeDrawing("Code128", value=texto, width=largura, height=altura, quiet=True)
+        with fitz.open("pdf", renderPDF.drawToString(desenho)) as codigo:
+            pagina.draw_rect(destino, color=None, fill=(1, 1, 1), overlay=True)
+            pagina.show_pdf_page(destino, codigo, 0, overlay=True)
+
+
+    def desenhar_marcas_configuradas(pagina, marcas, nome_arquivo, numero, total):
+        marcas = [m for m in marcas or () if m.inclui_pagina(numero)]
+        if not marcas:
+            return
+        valores = {"{nomepdf}": nome_arquivo, "{pagina}": str(numero), "{paginas}": str(numero),
+                   "{total}": str(total), "{pagina/total}": f"{numero}/{total}",
+                   "{total/paginas}": f"{numero}/{total}"}
+
+        origem = pagina.cropbox_position
+        apara = (pagina.trimbox - (origem.x, origem.y, origem.x, origem.y)) * pagina.rotation_matrix
+        apara &= pagina.rect
+        if apara.is_empty:
+            apara = pagina.rect
+
+        def desenhar(destino):
+            for marca in marcas:
+                texto = re.sub(r"\{[^{}]*\}", lambda token: valores.get(token[0], token[0]), marca.texto)
+                area = apara if marca.referencia == "Apara (TrimBox)" else destino.rect
+                desenhar_marca_configurada(destino, marca, texto, area)
+
+        rotacao = pagina.rotation
+        if rotacao == 0:
+            desenhar(pagina)
+            return
+        with fitz.open() as camada:
+            visual = camada.new_page(width=pagina.rect.width, height=pagina.rect.height)
+            desenhar(visual)
+            pagina.set_rotation(0)
+            try:
+                pagina.show_pdf_page(pagina.rect, camada, 0, rotate=rotacao, overlay=True)
+            finally:
+                pagina.set_rotation(rotacao)
+
+
+    ACOES = ("Continuar", "Comprimir PDF", "Fontes em contornos", "Converter em grayscale")
+    PADROES_PDF = ("PDF", "PDF/X-1a", "PDF/X-4")
+
+    def converter_saida(doc, recursos, formato, ps, icc):
+        if formato=="PDF" and not ps:
+            return doc
+        gs = localizar_ghostscript()
+        if not gs:
+            raise ValueError("Instale Ghostscript para executar o fechamento.")
+        tmp = recursos.enter_context(tempfile.TemporaryDirectory(prefix="destilacao_"))
+        entrada = os.path.join(tmp,"entrada.pdf")
+        doc.save(entrada)
+        flags = getattr(subprocess,"CREATE_NO_WINDOW",0)
+        def rodar(args):
+            proc = subprocess.run([gs,"-q","-dBATCH","-dNOPAUSE","-dSAFER","-dAutoRotatePages=/None",*args],
+                                  cwd=tmp,capture_output=True,creationflags=flags)
+            if proc.returncode:
+                detalhe = (proc.stdout+proc.stderr).decode(errors="replace")
+                raise ValueError("Ghostscript: "+detalhe[:1200])
+        if ps:
+            rodar(["-sDEVICE=ps2write","-sOutputFile=intermediario.ps","-f",entrada])
+            entrada = "intermediario.ps"
+        args = ["-sDEVICE=pdfwrite","-sOutputFile=final.pdf"]
+        if formato != "PDF":
+            versao = subprocess.check_output([gs,"--version"],creationflags=flags).decode().strip()
+            if tuple(map(int,versao.split(".")[:2])) < (10,5):
+                raise ValueError("PDF/X requer Ghostscript 10.05 ou superior.")
+            with open(icc,"rb") as f:
+                cab = f.read(128)
+            if cab[16:20]!=b"CMYK" or cab[36:40]!=b"acsp" or cab[12:16]!=b"prtr":
+                raise ValueError("Selecione o perfil ICC CMYK de saída da gráfica.")
+            shutil.copyfile(icc,os.path.join(tmp,"saida.icc"))
+            versao_x = "PDF/X-4" if formato=="PDF/X-4" else "PDF/X-1a:2001"
+            identificador = os.path.splitext(os.path.basename(icc))[0].encode().hex()
+            prefixo = f"""%!
+    [ /Title (Fechamento) /Trapped /False /GTS_PDFXVersion ({versao_x}) /DOCINFO pdfmark
+    [/_objdef {{perfil}} /type /stream /OBJ pdfmark
+    [{{perfil}} << /N 4 >> /PUT pdfmark
+    [{{perfil}} (saida.icc) (r) file /PUT pdfmark
+    [/_objdef {{intencao}} /type /dict /OBJ pdfmark
+    [{{intencao}} << /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier <{identificador}> /Info <{identificador}> /DestOutputProfile {{perfil}} >> /PUT pdfmark
+    [{{Catalog}} << /OutputIntents [{{intencao}}] >> /PUT pdfmark
+    """
+            with open(os.path.join(tmp,"perfil.ps"),"w",encoding="ascii") as f:
+                f.write(prefixo)
+            args += ["-dPDFX="+("4" if formato=="PDF/X-4" else "1"),"-sColorConversionStrategy=CMYK",
+                     "-sOutputICCProfile=saida.icc","--permit-file-read=saida.icc","-f","perfil.ps"]
+        rodar(args+["-f",entrada])
+        final = recursos.enter_context(fitz.open(os.path.join(tmp,"final.pdf")))
+        if len(final)!=len(doc):
+            raise ValueError("A destilação alterou a quantidade de páginas.")
+        if formato!="PDF" and final.xref_get_key(final.pdf_catalog(),"OutputIntents")[0]=="null":
+            raise ValueError("Falha ao gravar a intenção de saída do PDF/X.")
+        return final
+
+
+    def executar_fechamento(doc, recursos, acoes):
+        if not acoes or acoes == ["Continuar"]:
+            return doc
+        tmp = recursos.enter_context(tempfile.TemporaryDirectory(prefix="fechamento_"))
+        destino = os.path.join(tmp, "resultado.pdf")
+        if any(a in acoes for a in ACOES[2:]):
+            gs = next((p for nome in ("gswin64c", "gswin32c", "gs")
+                       if (p := shutil.which(nome))), None)
+            if not gs:
+                candidatos = sorted(glob.glob(os.path.join(os.environ.get("ProgramFiles", ""), "gs", "gs*", "bin", "gswin64c.exe")))
+                gs = candidatos[-1] if candidatos else None
+            if not gs:
+                raise ValueError("Instale o Ghostscript para converter cores ou fontes.")
+            entrada = os.path.join(tmp, "entrada.pdf")
+            doc.save(entrada)
+            cmd = [gs, "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pdfwrite",
+                   "-dAutoRotatePages=/None", "-sOutputFile=" + destino]
+            if ACOES[2] in acoes:
+                cmd.append("-dNoOutputFonts")
+            if ACOES[3] in acoes:
+                cmd.extend(["-sColorConversionStrategy=Gray", "-dProcessColorModel=/DeviceGray"])
+            subprocess.run(cmd + ["-f", entrada], check=True, stdout=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            doc = recursos.enter_context(fitz.open(destino))
+        if ACOES[1] in acoes:
+            compacto = os.path.join(tmp, "compacto.pdf")
+            doc.save(compacto, garbage=4, deflate=True, deflate_images=True, deflate_fonts=True)
+            doc = recursos.enter_context(fitz.open(compacto))
+        return doc
+
+
+    def centralizar_ao_abrir(janela):
+        def posicionar():
+            if not janela.winfo_exists():
+                return
+            janela.update_idletasks()
+            pai = janela.master
+            if isinstance(janela, tk.Toplevel) and janela.transient():
+                pai = janela.nametowidget(str(janela.transient()))
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes as wt
+                class MonitorInfo(ctypes.Structure):
+                    _fields_ = [("size",wt.DWORD),("monitor",wt.RECT),("work",wt.RECT),("flags",wt.DWORD)]
+                api = ctypes.windll.user32
+                api.GetAncestor.argtypes = [wt.HWND,wt.UINT]
+                api.GetAncestor.restype = wt.HWND
+                api.MonitorFromWindow.argtypes = [wt.HWND,wt.DWORD]
+                api.MonitorFromWindow.restype = wt.HANDLE
+                api.GetMonitorInfoW.argtypes = [wt.HANDLE,ctypes.POINTER(MonitorInfo)]
+                api.GetWindowRect.argtypes = [wt.HWND,ctypes.POINTER(wt.RECT)]
+                api.SetWindowPos.argtypes = [wt.HWND,wt.HWND,ctypes.c_int,ctypes.c_int,
+                                             ctypes.c_int,ctypes.c_int,wt.UINT]
+                hwnd = api.GetAncestor(janela.winfo_id(),2)
+                dono = api.GetAncestor(pai.winfo_id(),2) if pai else hwnd
+                info = MonitorInfo()
+                info.size = ctypes.sizeof(info)
+                caixa = wt.RECT()
+                if api.GetMonitorInfoW(api.MonitorFromWindow(dono,2),ctypes.byref(info)) and api.GetWindowRect(hwnd,ctypes.byref(caixa)):
+                    area = info.work
+                    x = area.left + max(0,(area.right-area.left-(caixa.right-caixa.left))//2)
+                    y = area.top + max(0,(area.bottom-area.top-(caixa.bottom-caixa.top))//2)
+                    if api.SetWindowPos(hwnd,None,x,y,0,0,0x0015):
+                        return
+            w,h = janela.winfo_width(),janela.winfo_height()
+            if pai and pai.winfo_viewable():
+                x = pai.winfo_rootx()+(pai.winfo_width()-w)//2
+                y = pai.winfo_rooty()+(pai.winfo_height()-h)//2
+            else:
+                x = (janela.winfo_screenwidth()-w)//2
+                y = (janela.winfo_screenheight()-h)//2
+            janela.geometry(f"+{max(0,x)}+{max(0,y)}")
+        def ao_mapear(evento):
+            if evento.widget is janela:
+                janela.unbind("<Map>", vinculo)
+                janela.after_idle(posicionar)
+        if janela.winfo_ismapped():
+            janela.after_idle(posicionar)
+        else:
+            vinculo = janela.bind("<Map>",ao_mapear,add="+")
+        return janela
+
+    aba_montagem.columnconfigure(0, weight=0, minsize=405)
+    aba_montagem.columnconfigure(2, weight=1)
+    aba_montagem.rowconfigure(0, weight=1)
+
+    config_individual = ttk.Frame(aba_montagem, padding=(12, 8, 0, 0))
+    config_individual.grid(row=0, column=0, sticky="nsew")
+    config_individual.columnconfigure(0, weight=1)
+    config_individual.rowconfigure(2, weight=1)
+    ttk.Label(config_individual, text="GPrint").grid(row=0, column=0, sticky="w")
+    ttk.Label(config_individual, text="Montagem individual").grid(
+        row=1, column=0, sticky="w", pady=(2, 8))
+
+    abas_individuais = ttk.Notebook(config_individual)
+    abas_individuais.grid(row=2, column=0, sticky="nsew")
+    paineis_rolaveis = {}
+
+
+    def adicionar_secao_individual(nome, padding=0):
+        secao = ttk.Frame(abas_individuais)
+        abas_individuais.add(secao, text=nome)
+        secao.columnconfigure(0, weight=1)
+        secao.rowconfigure(0, weight=1)
+        visual = tk.Canvas(secao, bg=app.style.colors.bg, highlightthickness=0, borderwidth=0, width=388, height=100)
+        visual.grid(row=0, column=0, sticky="nsew")
+        adicionar_barra_automatica(secao, visual, "y", row=0, column=1)
+        corpo = ttk.Frame(visual, padding=padding)
+        corpo.columnconfigure(0, weight=1)
+        janela_corpo = visual.create_window(0, 0, window=corpo, anchor="nw")
+        def ajustar_area(_evento):
+            largura = visual.winfo_width()
+            altura = visual.winfo_height()
+            visual.itemconfigure(janela_corpo, width=largura)
+            conteudo = corpo.winfo_reqheight()
+            visual.configure(scrollregion=(0, 0, largura, max(altura, conteudo)))
+            if conteudo <= altura:
+                visual.yview_moveto(0)
+
+        corpo.bind("<Configure>", ajustar_area)
+        visual.bind("<Configure>", ajustar_area)
+        paineis_rolaveis[secao] = visual
+        return secao, corpo
+
+
+    secao_tipo, aba_tipo = adicionar_secao_individual("Tipo e folha")
+    _, aba_posicao = adicionar_secao_individual("Posição")
+    _, aba_acabamento = adicionar_secao_individual("Sangria e corte")
+    secao_capa, aba_capa = adicionar_secao_individual("Capa")
+    secao_marcas, aba_marcas_individuais = adicionar_secao_individual("Marcas d’água", padding=10)
+
+
+    def rolar(evento):
+        if getattr(evento, "num", None) == 4:
+            passos = -1
+        elif getattr(evento, "num", None) == 5:
+            passos = 1
+        else:
+            passos = -int(evento.delta / 120)
+        widget = evento.widget
+        while widget is not None:
+            if isinstance(widget, (tk.Listbox, ttk.Combobox, ttk.Spinbox)):
+                return
+            if widget is previa.canvas:
+                if previa.canvas.yview() != (0.0, 1.0):
+                    previa.canvas.yview_scroll(passos, "units")
+                return "break"
+            if widget in paineis_rolaveis:
+                painel = paineis_rolaveis[widget]
+                if painel.yview() != (0.0, 1.0):
+                    painel.yview_scroll(passos, "units")
+                return "break"
+            widget = getattr(widget, "master", None)
+
+
+    for evento in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        root.bind(evento, rolar, add="+")
+
+
+    # Montagem e folha
+    frame_montagem = ttk.LabelFrame(aba_tipo, text="Tipo de montagem", padding=9)
+    frame_montagem.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
+    frame_montagem.columnconfigure(1, weight=1)
+    montagem_var = tk.StringVar(value="1 na folha")
+    montagem_combo = ttk.Combobox(
+        frame_montagem, textvariable=montagem_var, state="readonly", width=25,
+        values=ORDEM_MONTAGENS,
+    )
+    montagem_combo.grid(row=0, column=0, columnspan=2, sticky="ew")
+
+    label_espaco = ttk.Label(frame_montagem, text="Vão entre páginas (mm)")
+    label_espaco.grid(row=1, column=0, padx=(0, 8), pady=(7, 0), sticky="w")
+    espaco_var = tk.StringVar(value="0")
+    entry_espaco = ttk.Entry(frame_montagem, textvariable=espaco_var, width=8)
+    entry_espaco.grid(row=1, column=1, pady=(7, 0), sticky="w")
+
+    girar_cartao_var = tk.BooleanVar(value=False)
+    girar_cartao_check = ttk.Checkbutton(frame_montagem, text="Permitir girar o cartão para caber mais",
+                                        variable=girar_cartao_var)
+    girar_cartao_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    base_imposicao_var = tk.StringVar(value=BASES_IMPOSICAO[0])
+    manter_tamanho_original_var = tk.BooleanVar(value=True)
+    ttk.Label(frame_montagem,text="Base da imposição").grid(row=4,column=0,columnspan=2,sticky="w")
+    ttk.Combobox(frame_montagem,textvariable=base_imposicao_var,values=BASES_IMPOSICAO,
+                 state="readonly").grid(row=5,column=0,columnspan=2,sticky="ew")
+    ttk.Checkbutton(frame_montagem, text="Manter tamanho original", variable=manter_tamanho_original_var,
+                    ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    frame_folha = ttk.LabelFrame(aba_tipo, text="Formato da folha", padding=9)
+    frame_folha.grid(row=2, column=0, padx=12, pady=4, sticky="ew")
+    frame_folha.columnconfigure(0, weight=1)
+    formato_var = tk.StringVar(value="Automático")
+    formatos = ["Automático", *PAPER_SIZES, "Personalizado"]
+    formato_combo = ttk.Combobox(frame_folha, textvariable=formato_var, values=formatos, state="readonly", width=15)
+    formato_combo.grid(row=0, column=0, sticky="w", padx=(0, 8))
+    dimensao_folha_label = ttk.Label(frame_folha, foreground="#17478E")
+    dimensao_folha_label.grid(row=0, column=1, sticky="e")
+    orientacao_var = tk.StringVar(value="Do PDF")
+    ttk.Label(frame_folha, text="Orientação do papel").grid(row=2, column=0, sticky="w", pady=(6, 0))
+    ttk.Combobox(frame_folha, textvariable=orientacao_var, values=ORIENTACOES, state="readonly",
+                 width=12).grid(row=2, column=1, sticky="e", pady=(6, 0))
+
+    frame_folha_auto = ttk.Frame(frame_folha)
+    frame_folha_auto.grid(row=1, column=0, columnspan=2, sticky="w", pady=(7, 0))
+    ttk.Label(frame_folha_auto, text="Margem branca extra por borda (mm)").pack(side="left", padx=(0, 8))
+    margem_var = tk.StringVar(value="5")
+    controle_medida(frame_folha_auto, margem_var, 5, math.inf, 1).pack(side="left")
+
+    frame_pers = ttk.Frame(frame_folha)
+    frame_pers.grid(row=1, column=0, columnspan=2, sticky="w", pady=(7, 0))
+    largura_var = tk.StringVar(value="210")
+    altura_var = tk.StringVar(value="297")
+    for texto, variavel in (("Largura (mm)", largura_var), ("Altura (mm)", altura_var)):
+        ttk.Label(frame_pers, text=texto).pack(side="left", padx=(0, 6))
+        ttk.Entry(frame_pers, textvariable=variavel, width=7).pack(side="left", padx=(0, 12))
+
+    # Medidas da capa
+    frame_capa = ttk.LabelFrame(aba_capa, text="Medidas da capa", padding=9)
+    frame_capa.grid(row=3, column=0, padx=12, pady=4, sticky="ew")
+    frame_capa.columnconfigure(0, weight=1)
+    capa_usar_medida_var = tk.BooleanVar(value=False)
+    livro_largura_var = tk.StringVar(value="160")
+    livro_altura_var = tk.StringVar(value="230")
+    capa_orelha_var = tk.BooleanVar(value=True)
+    capa_orelha_lados_var = tk.StringVar(value="Ambos")
+    capa_orelha_mm_var = tk.StringVar(value="80")
+    lombada_paginas_var = tk.StringVar(value="100")
+    lombada_papel_var = tk.StringVar(value="Avena 80 / Océ")
+    lombada_manual_var = tk.BooleanVar(value=False)
+    lombada_valor_var = tk.StringVar(value="")
+    capa_marcas_dobra_var = tk.BooleanVar(value=True)
+
+    ttk.Checkbutton(frame_capa, text="Definir por formato do livro", variable=capa_usar_medida_var,
+                    ).grid(row=0, column=0, sticky="w")
+    frame_medida_livro = ttk.Frame(frame_capa)
+    frame_medida_livro.grid(row=1, column=0, sticky="w", padx=(16, 0), pady=(3, 6))
+    for texto, variavel in (("Largura (mm)", livro_largura_var), ("Altura (mm)", livro_altura_var)):
+        ttk.Label(frame_medida_livro, text=texto).pack(side="left", padx=(0, 6))
+        ttk.Entry(frame_medida_livro, textvariable=variavel, width=7).pack(side="left", padx=(0, 10))
+
+    ttk.Checkbutton(frame_capa, text="Tem orelha", variable=capa_orelha_var,
+                    ).grid(row=2, column=0, sticky="w", pady=(5, 0))
+    frame_orelhas = ttk.Frame(frame_capa)
+    frame_orelhas.grid(row=3, column=0, sticky="w", padx=(16, 0), pady=(3, 6))
+    ttk.Label(frame_orelhas, text="Lado").grid(row=0, column=0, sticky="w", padx=(0, 6))
+    ttk.Combobox(frame_orelhas, textvariable=capa_orelha_lados_var, state="readonly", width=10,
+                 values=("Ambos", "Esquerdo", "Direito")).grid(row=0, column=1, sticky="w")
+    ttk.Label(frame_orelhas, text="Largura (mm)").grid(row=0, column=2, sticky="w", padx=(10, 6))
+    ttk.Entry(frame_orelhas, textvariable=capa_orelha_mm_var, width=7).grid(row=0, column=3, sticky="w")
+
+    ttk.Separator(frame_capa).grid(row=4, column=0, sticky="ew", pady=(4, 6))
+    linha_lombada = ttk.Frame(frame_capa)
+    linha_lombada.grid(row=5, column=0, sticky="ew")
+    ttk.Label(linha_lombada, text="Lombada").pack(side="left")
+    ttk.Checkbutton(linha_lombada, text="Informar manualmente", variable=lombada_manual_var,
+                    ).pack(side="right")
+    campos_lombada_automatica = ttk.Frame(frame_capa)
+    campos_lombada_automatica.grid(row=6, column=0, sticky="ew", pady=(4, 0))
+    campos_lombada_automatica.columnconfigure(1, weight=1)
+    ttk.Label(campos_lombada_automatica, text="Páginas do miolo").grid(row=0, column=0, sticky="w", padx=(0, 8))
+    ttk.Entry(campos_lombada_automatica, textvariable=lombada_paginas_var, width=8).grid(row=0, column=1, sticky="w")
+    ttk.Label(campos_lombada_automatica, text="Papel do miolo").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+    ttk.Combobox(campos_lombada_automatica, textvariable=lombada_papel_var, state="readonly", width=22,
+                 values=(*PAPEIS_LOMBADA, CAPA_DURA_OFFSET75)).grid(row=1, column=1, sticky="ew", pady=4)
+
+    campos_lombada_manual = ttk.Frame(frame_capa)
+    campos_lombada_manual.grid(row=6, column=0, sticky="w", pady=(4, 0))
+    ttk.Label(campos_lombada_manual, text="Largura (mm)").pack(side="left", padx=(0, 6))
+    ttk.Entry(campos_lombada_manual, textvariable=lombada_valor_var, width=8).pack(side="left")
+    lombada_resultado = ttk.Label(frame_capa, wraplength=310)
+    lombada_resultado.grid(row=7, column=0, sticky="ew", pady=(3, 0))
+
+    resumo_capa = ttk.Frame(frame_capa)
+    resumo_capa.grid(row=8, column=0, sticky="ew", pady=(8, 0))
+    resumo_capa.columnconfigure(0, weight=1)
+    medida_aberta_label = ttk.Label(resumo_capa, wraplength=220)
+    medida_aberta_label.grid(row=0, column=0, sticky="w")
+    ajustar_apara_btn = ttk.Button(resumo_capa, text="Ajustar apara...", command=lambda: previa.ajustar_apara_capa())
+    ajustar_apara_btn.grid(row=0, column=1, sticky="e", padx=(6, 0))
+
+    # Sangria, corte e identificação
+    frame_acabamento = ttk.LabelFrame(aba_acabamento, text="Sangria e marcas", padding=9)
+    frame_acabamento.grid(row=5, column=0, padx=12, pady=4, sticky="ew")
+    frame_acabamento.columnconfigure(1, weight=1)
+
+    def on_sangria_toggle():
+        for controle in (label_sangria, entry_sangria, sangria_opcoes):
+            if sangria_var.get():
+                controle.grid()
+            else:
+                controle.grid_remove()
+
+    sangria_var = tk.BooleanVar(value=True)
+    sangria_check = ttk.Checkbutton(
+        frame_acabamento,
+        text="Incluir sangria espelhada",
+        variable=sangria_var,
+        command=on_sangria_toggle,
+        
+    )
+    sangria_check.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 5))
+
+    label_sangria = ttk.Label(frame_acabamento, text="Sangria (mm):")
+    label_sangria.grid(row=1, column=0, padx=(0, 12), pady=4, sticky="w")
+    sangria_mm_var = tk.StringVar(value="3")
+    entry_sangria = controle_medida(frame_acabamento, sangria_mm_var, 1, 5, 1)
+    entry_sangria.grid(row=1, column=1, padx=2, pady=4, sticky="w")
+
+    sangria_opcoes = ttk.Frame(frame_acabamento)
+    sangria_opcoes.grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 5))
+    ttk.Label(
+        sangria_opcoes,
+        text="Sangria vetorial",
+        
+        foreground="#66768A",
+    ).grid(row=0, column=0, sticky="w")
+    on_sangria_toggle()
+
+    marcas_var = tk.BooleanVar(value=True)
+    marcas_check = ttk.Checkbutton(
+        frame_acabamento,
+        text="Incluir marcas de corte",
+        variable=marcas_var,
+        
+    )
+    marcas_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
+
+    traco_var = tk.StringVar(value="3")
+    recuo_var = tk.StringVar(value="2")
+    espessura_var = tk.StringVar(value="0,5")
+    campos_marcas = ttk.Frame(frame_acabamento)
+    campos_marcas.grid(row=5, column=0, columnspan=2, sticky="w", padx=(22, 0), pady=(0, 6))
+    for coluna, (texto, variavel) in enumerate((
+        ("Comprimento (mm)", traco_var),
+        ("Recuo da apara (mm)", recuo_var),
+        ("Espessura (pt)", espessura_var),
+    )):
+        ttk.Label(campos_marcas, text=texto).grid(row=0, column=coluna, sticky="w", padx=(0, 8))
+        chave = ("traco_var", "recuo_var", "espessura_var")[coluna]
+        controle_medida(campos_marcas, variavel, *LIMITES_CORTE[chave]).grid(row=1, column=coluna, sticky="w")
+
+
+    def atualizar_campos_marcas(*_args):
+        if marcas_var.get() or (montagem_var.get() == MONTAGEM_CAPA and capa_marcas_dobra_var.get()):
+            campos_marcas.grid()
+        else:
+            campos_marcas.grid_remove()
+
+
+    marcas_var.trace_add("write", atualizar_campos_marcas)
+
+    marcas_dobra_check = ttk.Checkbutton(frame_acabamento, text="Incluir marcas de dobra",
+                                        variable=capa_marcas_dobra_var)
+    marcas_dobra_check.grid(row=4, column=0, columnspan=2, sticky="w", pady=(3, 4))
+
+    marcas_dagua_var = tk.BooleanVar(value=False)
+    marca_modo_var = tk.StringVar(value="Padrão")
+    marca_texto_var = tk.StringVar(value="")
+    marca_tamanho_var = tk.StringVar(value="8")
+    marca_horizontal_var = tk.StringVar(value="Centro")
+    marca_vertical_var = tk.StringVar(value="Base")
+
+    frame_posicao = ttk.LabelFrame(aba_posicao, text="Posição na folha", padding=9)
+    frame_posicao.grid(row=4, column=0, padx=12, pady=4, sticky="ew")
+    alinhamento_x_var = tk.StringVar(value="Original")
+    alinhamento_y_var = tk.StringVar(value="Original")
+    deslocamento_x_var = tk.StringVar(value="0")
+    deslocamento_y_var = tk.StringVar(value="0")
+    for coluna, (eixo, alinhamento, deslocamento, valores, legenda) in enumerate((
+        ("Horizontal", alinhamento_x_var, deslocamento_x_var, ("Original", "Esquerda", "Centro", "Direita"), "X (mm) →"),
+        ("Vertical", alinhamento_y_var, deslocamento_y_var, ("Original", "Topo", "Centro", "Base"), "Y (mm) ↓"),
+    )):
+        quadro = ttk.Frame(frame_posicao)
+        quadro.grid(row=coluna, column=0, sticky="w", pady=(0, 5))
+        ttk.Label(quadro, text=f"Alinhamento {eixo.lower()}").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ttk.Combobox(quadro, textvariable=alinhamento, values=valores, state="readonly", width=11).grid(
+            row=1, column=0, sticky="w", pady=(2, 3))
+        ttk.Label(quadro, text=f"Deslocamento {legenda[0]} (mm)").grid(row=0, column=1, sticky="w")
+        controle_medida(quadro, deslocamento, -math.inf, math.inf, 1, True).grid(row=1, column=1, sticky="w")
+
+    giro_var = tk.StringVar(value="0")
+    ttk.Label(frame_posicao,text="Giro da montagem (°)").grid(row=2,column=0,sticky="w")
+    controle_medida(frame_posicao,giro_var,-math.inf,math.inf,1,True).grid(row=3,column=0,sticky="w")
+
+    # Compressão opcional
+    frame_compressao = ttk.LabelFrame(aba_acabamento, text="Compressão do PDF", padding=9)
+
+    frame_compressao.columnconfigure(1, weight=1)
+
+    def on_compressao_toggle():
+        if comprimir_entrada_var.get():
+            compressao_opcoes.grid()
+        else:
+            compressao_opcoes.grid_remove()
+
+    comprimir_entrada_var = tk.BooleanVar(value=False)
+    comprimir_check = ttk.Checkbutton(
+        frame_compressao,
+        text="Comprimir o PDF antes de montar",
+        variable=comprimir_entrada_var,
+        command=on_compressao_toggle,
+        
+    )
+    comprimir_check.grid(row=0, column=0, columnspan=2, sticky="w")
+
+    compressao_opcoes = ttk.Frame(frame_compressao)
+    compressao_opcoes.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    ttk.Label(compressao_opcoes, text="Resolução:").grid(row=0, column=0, padx=(0, 12), sticky="w")
+    compressao_dpi_var = tk.StringVar(value="300")
+    compressao_dpi_combo = ttk.Combobox(
+        compressao_opcoes,
+        textvariable=compressao_dpi_var,
+        values=["300", "600"],
+        state="readonly",
+        width=8,
+    )
+    compressao_dpi_combo.grid(row=0, column=1, sticky="w")
+    ttk.Label(
+        compressao_opcoes,
+        text="300 DPI gera arquivos menores. 600 DPI preserva mais detalhes.",
+        wraplength=350,
+        
+        foreground="#66768A",
+    ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
+    compressao_opcoes.grid_remove()
+
+    # Execução e andamento
+    frame_execucao = ttk.Frame(aba_montagem, padding=(12, 5, 12, 8))
+    frame_execucao.grid(row=1, column=0, sticky="ew")
+    frame_execucao.columnconfigure((0, 1), weight=1)
+    painel_previa = ttk.LabelFrame(aba_montagem, text="Prévia da montagem", padding=10)
+    painel_previa.grid(row=0, column=2, rowspan=2, padx=(10, 12), pady=(12, 10), sticky="nsew")
+    previa = PreviaMontagem(painel_previa)
+    escolher_btn = ttk.Button(frame_execucao, text="Escolher PDFs ou imagens…", command=previa.escolher_pdf)
+    escolher_btn.grid(row=0, column=0, sticky="ew", padx=(0, 5), pady=(0, 6))
+    processar_btn = ttk.Button(frame_execucao, text="Montar e salvar", command=processar)
+    processar_btn.grid(row=0, column=1, sticky="ew", pady=(0, 6))
+    agrupar_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(frame_execucao, text="Agrupar em um único PDF", variable=agrupar_var).grid(
+        row=1, column=0, columnspan=2, sticky="w")
+    progress_bar = ttk.Progressbar(frame_execucao, orient="horizontal", mode="determinate")
+    progress_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=4)
+    status = ttk.Label(frame_execucao, text="Pronto para montar.", wraplength=365, justify="center")
+    status.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+
+    def controles_saida(painel,valores):
+        padrao = tk.StringVar(value=valores.get("padrao","PDF"))
+        ps = tk.BooleanVar(value=valores.get("ps",False))
+        icc = tk.StringVar(value=valores.get("icc",""))
+        ttk.Checkbutton(painel,text="Gerar PostScript e destilar em PDF",variable=ps).pack(anchor="w")
+        ttk.Label(painel,text="Formato de saída").pack(anchor="w")
+        ttk.Combobox(painel,textvariable=padrao,values=PADROES_PDF,state="readonly").pack(fill="x")
+        ttk.Label(painel,text="Perfil ICC CMYK para PDF/X").pack(anchor="w")
+        linha=ttk.Frame(painel)
+        linha.pack(fill="x")
+        ttk.Entry(linha,textvariable=icc).pack(side="left",fill="x",expand=True)
+        def selecionar():
+            caminho=filedialog.askopenfilename(parent=painel.winfo_toplevel(),filetypes=[("Perfil ICC","*.icc *.icm")])
+            if caminho:
+                icc.set(caminho)
+        ttk.Button(linha,text="Procurar…",command=selecionar).pack(side="right")
+        return dict(padrao=padrao,ps=ps,icc=icc)
+
+
+    CAMPOS_MARCA = (
+        ("aplicar_em", "Aplicar nas páginas", ("Todas", "Pares", "Ímpares", "Específicas")),
+        ("selecao", "Páginas (ex.: 10, 11-20)", ()),
+        ("tipo", "Elemento", ("Texto", "QR Code", "Código de barras")),
+        ("modo", "Modelo", ("Padrão", "Personalizar")),
+        ("texto", "Conteúdo", ()),
+        ("tamanho", "Fonte (pt)", ()),
+        ("largura", "Largura ou lado (mm)", ()),
+        ("altura", "Altura (mm)", ()),
+        ("horizontal", "Horizontal", ("Esquerda", "Centro", "Direita")),
+        ("vertical", "Vertical", ("Topo", "Meio", "Base")),
+        ("marca_x", "Deslocamento X (mm)", ()),
+        ("marca_y", "Deslocamento Y (mm)", ()),
+        ("marca_giro", "Giro da marca (°)", ()),
+        ("referencia", "Referência", ("Folha", "Apara (TrimBox)")),
+        ("margem", "Recuo da referência (mm)", ()),
+        ("cor", "Cor do texto", ()),
+    )
+    PADRAO_MARCA = {"marca_x":"0","marca_y":"0","marca_giro":"0","aplicar_em":"Todas", "selecao":"", "tipo": "Texto", "modo": "Padrão", "texto": "{nomepdf}_MONTADO",
+                    "tamanho": "8", "largura": "30", "altura": "14", "horizontal": "Centro",
+                    "vertical": "Topo", "referencia": "Folha", "margem": "1", "cor": "#000000"}
+    MARCADORES = ("{nomepdf}", "{pagina}", "{paginas}", "{total}", "{pagina/total}", "{total/paginas}")
+    marcas_individuais = []
+    def ler_marcas_individuais(itens, exigir=False):
+        if exigir and not itens:
+            raise ValueError("Adicione ao menos uma marca.")
+        marcas = []
+        for numero, campos in enumerate(itens, 1):
+            try:
+                tipo = campos["tipo"]
+                texto = campos["texto"].strip()
+                if tipo == "Texto" and campos["modo"] == "Padrão":
+                    texto = "{pagina/total} {nomepdf}"
+                if not texto or "\n" in texto or "\r" in texto:
+                    raise ValueError("Informe um conteúdo de uma linha.")
+                for token in re.findall(r"\{[^{}]*\}", texto):
+                    if token not in MARCADORES:
+                        raise ValueError(f"Variável desconhecida: {token}.")
+                cor_hex = campos["cor"]
+                if not re.fullmatch(r"#[0-9a-fA-F]{6}", cor_hex):
+                    raise ValueError("Escolha uma cor no formato #RRGGBB.")
+                fonte = largura = altura = 0
+                if tipo == "Texto":
+                    fonte = ler_numero(campos["tamanho"], "Fonte (pt)", 1, 144)
+                else:
+                    largura = ler_numero(campos["largura"], "Largura (mm)", 5) * PT_POR_MM
+                    altura = largura if tipo == "QR Code" else ler_numero(campos["altura"], "Altura (mm)", 5) * PT_POR_MM
+                recuo = ler_numero(campos["margem"], "Recuo (mm)", 1) * PT_POR_MM
+                cor = tuple(int(cor_hex[i:i + 2], 16) / 255 for i in (1, 3, 5))
+                aplicar_em = campos.get("aplicar_em", "Todas")
+                intervalos = intervalos_da_marca(campos.get("selecao", "")) if aplicar_em == "Específicas" else ()
+                marcas.append(MarcaConfigurada(tipo, texto, campos["horizontal"], campos["vertical"],
+                                                campos.get("referencia", "Folha"), recuo, fonte, cor, largura, altura, aplicar_em, intervalos,
+                                                ler_numero(campos.get("marca_x","0"), "X") * PT_POR_MM,
+                                                ler_numero(campos.get("marca_y","0"), "Y") * PT_POR_MM,
+                                                ler_numero(campos.get("marca_giro","0"), "Giro da marca") % 360))
+            except ValueError as erro:
+                raise ValueError(f"Marca {numero}: {erro}") from None
+        return marcas
+
+
+
+
+
+    class CamposMarcas:
+        def montar_painel_marcas(self, painel):
+            self.criar_lista_marcas(painel)
+            for chave, rotulo, escolhas in CAMPOS_MARCA:
+                self.criar_campo(painel, chave, rotulo, escolhas)
+            self.ajuda_marcas = ttk.Frame(painel)
+            self.ajuda_marcas.grid(sticky="ew")
+            botoes = ttk.Frame(self.ajuda_marcas)
+            botoes.pack(anchor="w", pady=(4, 0))
+            for i, token in enumerate(("{nomepdf}", "{pagina}", "{total}", "{total/paginas}")):
+                ttk.Button(botoes, text=token, command=lambda t=token: self.inserir_token(t)).grid(
+                    row=i // 2, column=i % 2, sticky="ew", padx=2, pady=1)
+            ttk.Label(self.ajuda_marcas, text="A referência Apara usa o TrimBox da primeira arte da face.",
+                      wraplength=265).pack(anchor="w", pady=6)
+            self.atualizar_lista_marcas(0 if self.itens_marca else None)
+
+        def atualizar_campos_marca(self):
+            valores = self.valores()
+            ativo = self.marca_ativa is not None
+            tipo = valores["tipo"]
+            texto = tipo == "Texto"
+            visiveis = {chave: ativo for chave in self.linhas}
+            visiveis.update({
+                "selecao": ativo and valores["aplicar_em"] == "Específicas",
+                "modo": ativo and texto,
+                "texto": ativo and (not texto or valores["modo"] == "Personalizar"),
+                "tamanho": ativo and texto, "cor": ativo and texto,
+                "largura": ativo and not texto, "altura": ativo and tipo == "Código de barras",
+            })
+            for chave, visivel in visiveis.items():
+                if visivel:
+                    self.linhas[chave].grid()
+                else:
+                    self.linhas[chave].grid_remove()
+            if ativo:
+                self.ajuda_marcas.grid()
+            else:
+                self.ajuda_marcas.grid_remove()
+
+        def criar_campo(self, painel, chave, rotulo, escolhas):
+            valor = self.config[chave] if self.tipo == "Imposição" else PADRAO_MARCA[chave]
+            classe = tk.BooleanVar if isinstance(valor, bool) else tk.StringVar
+            variavel = self.campos[chave] = classe(master=self.janela, value=valor)
+            linha = self.linhas[chave] = ttk.Frame(painel)
+            linha.grid(sticky="ew", pady=2 if self.tipo != "Imposição" else 4)
+            linha.columnconfigure(1, weight=1)
+            if isinstance(valor, bool):
+                ttk.Checkbutton(linha, variable=variavel, text=rotulo).grid(sticky="w")
+            else:
+                ttk.Label(linha, text=rotulo).grid(row=0, column=0, sticky="w", padx=(0, 6))
+                if escolhas:
+                    campo = ttk.Combobox(linha, values=escolhas, textvariable=variavel, state="readonly", width=18)
+                elif chave in LIMITES_CORTE:
+                    campo = controle_medida(linha, variavel, *LIMITES_CORTE[chave])
+                elif chave == "sangria_mm_var":
+                    campo = controle_medida(linha, variavel, 1, 5, 1)
+                elif chave == "margem_var":
+                    campo = controle_medida(linha, variavel, 5, math.inf, 1)
+                elif chave in ("deslocamento_x_var", "deslocamento_y_var", "marca_x", "marca_y", "marca_giro", "giro_var"):
+                    campo = controle_medida(linha, variavel, -math.inf, math.inf, 1, True)
+                elif chave == "cor":
+                    campo = ttk.Button(linha, textvariable=variavel, command=self.escolher_cor)
+                else:
+                    campo = ttk.Entry(linha, textvariable=variavel, width=16)
+                campo.grid(row=0, column=1, sticky="ew")
+                if chave == "texto":
+                    self.entrada_marca = campo
+            if chave == "montagem_var":
+                variavel.trace_add("write", self.atualizar_montagem)
+            if chave in ("formato_var", "orientacao_var"):
+                variavel.trace_add("write", lambda *_: self.ajustar_formato_previa())
+            variavel.trace_add("write", self.agendar)
+
+
+        def criar_lista_marcas(self, painel):
+            bloco = ttk.Frame(painel)
+            bloco.grid(sticky="ew", pady=(0, 6))
+            bloco.columnconfigure(0, weight=1)
+            self.lista_marcas = tk.Listbox(bloco, height=3, exportselection=False)
+            self.lista_marcas.grid(row=0, column=0, sticky="ew")
+            barra = ttk.Scrollbar(bloco, orient="vertical", command=self.lista_marcas.yview)
+            barra.grid(row=0, column=1, sticky="ns")
+            self.lista_marcas.configure(yscrollcommand=barra.set)
+            self.lista_marcas.bind("<<ListboxSelect>>", self.selecionar_marca)
+            botoes = ttk.Frame(bloco)
+            botoes.grid(row=1, column=0, sticky="w", pady=(4, 0))
+            ttk.Button(botoes, text="+ Adicionar", command=self.adicionar_marca).pack(side="left")
+            ttk.Button(botoes, text="Excluir", command=self.excluir_marca).pack(side="left", padx=5)
+
+
+        def guardar_marca(self):
+            if self.marca_ativa is not None:
+                self.itens_marca[self.marca_ativa] = self.valores()
+                indice = self.marca_ativa
+                nome = f"{indice + 1}. {self.itens_marca[indice]['tipo']}"
+                if self.lista_marcas.get(indice) != nome:
+                    self.lista_marcas.delete(indice)
+                    self.lista_marcas.insert(indice, nome)
+                    self.lista_marcas.selection_set(indice)
+
+
+        def atualizar_lista_marcas(self, indice):
+            self.lista_marcas.delete(0, "end")
+            for numero, item in enumerate(self.itens_marca, 1):
+                self.lista_marcas.insert("end", f"{numero}. {item['tipo']}")
+            self.carregar_marca(indice)
+
+
+        def carregar_marca(self, indice):
+            self.marca_ativa = indice
+            if indice is not None:
+                self.lista_marcas.selection_clear(0, "end")
+                self.lista_marcas.selection_set(indice)
+                self.lista_marcas.see(indice)
+                for chave, valor in {**PADRAO_MARCA, **self.itens_marca[indice]}.items():
+                    self.campos[chave].set(valor)
+            self.agendar()
+
+
+        def selecionar_marca(self, _evento):
+            selecao = self.lista_marcas.curselection()
+            if selecao and selecao[0] != self.marca_ativa:
+                self.guardar_marca()
+                self.carregar_marca(selecao[0])
+
+
+        def adicionar_marca(self):
+            self.guardar_marca()
+            posicoes = [(h, v) for v in ("Topo", "Base", "Meio") for h in ("Centro", "Esquerda", "Direita")]
+            ocupadas = {(m["horizontal"], m["vertical"]) for m in self.itens_marca}
+            horizontal, vertical = next((p for p in posicoes if p not in ocupadas), ("Centro", "Base"))
+            self.itens_marca.append(dict(PADRAO_MARCA, modo="Personalizar", horizontal=horizontal, vertical=vertical))
+            self.atualizar_lista_marcas(len(self.itens_marca) - 1)
+
+
+        def excluir_marca(self):
+            if self.marca_ativa is not None:
+                self.itens_marca.pop(self.marca_ativa)
+                self.atualizar_lista_marcas(min(self.marca_ativa, len(self.itens_marca) - 1) if self.itens_marca else None)
+
+
+        def escolher_cor(self):
+            _, cor = colorchooser.askcolor(self.campos["cor"].get(), parent=self.janela, title="Cor do texto")
+            if cor:
+                self.campos["cor"].set(cor)
+
+
+        def inserir_token(self, token):
+            if self.marca_ativa is None:
+                return
+            self.campos["modo"].set("Personalizar")
+            self.atualizar_campos_marca()
+            self.entrada_marca.insert("insert", token)
+            self.entrada_marca.focus_set()
+
+
+        def valores(self):
+            return {chave: var.get() for chave, var in self.campos.items()}
+
+
+    class EditorMarcasIndividual(CamposMarcas):
+        def __init__(self, painel):
+            self.tipo = "Marcas d'água"
+            self.janela = root
+            self.campos = {}
+            self.linhas = {}
+            self.itens_marca = marcas_individuais
+            self.marca_ativa = None
+            self.pendente = None
+            self.montar_painel_marcas(painel)
+
+        def agendar(self, *_args):
+            if self.pendente is None:
+                self.pendente = self.janela.after_idle(self.atualizar)
+
+        def atualizar(self):
+            self.pendente = None
+            self.guardar_marca()
+            self.atualizar_campos_marca()
+            previa.agendar()
+
+
+    editor_marcas_individual = EditorMarcasIndividual(aba_marcas_individuais)
+
+    _, painel_fechamento = adicionar_secao_individual("Fechamento", padding=10)
+    fechamento_individual = {}
+    for acao in ACOES[1:]:
+        var = fechamento_individual[acao] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(painel_fechamento, text=acao, variable=var).pack(anchor="w", pady=4)
+
+    saida_individual = controles_saida(painel_fechamento,{})
+
+
+    def verificar_original():
+        if not previa.caminho and not previa.escolher_pdf():
+            return
+        from PIL import Image, ImageChops
+        try:
+            documento = fitz.open(previa.origem_original(previa.caminho))
+        except Exception as erro:
+            messagebox.showerror("Verificar cores", str(erro), parent=root)
+            return
+
+        def concluir(texto, erro=False):
+            documento.close()
+            botao_cores.configure(state="normal", text="Verificar se há coloridos")
+            mostrar = messagebox.showerror if erro else messagebox.showinfo
+            mostrar("Verificar cores", texto, parent=root)
+
+        def verificar_pagina(indice):
+            try:
+                if indice == 0:
+                    validar_pdf(documento)
+                pix = documento[indice].get_pixmap(dpi=144, colorspace=fitz.csRGB, alpha=False)
+                r, g, b = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).split()
+                if any(ImageChops.difference(x, y).getextrema()[1] > 2 for x, y in ((r, g), (g, b), (r, b))):
+                    concluir("Há cor visível no arquivo.")
+                elif indice + 1 == len(documento):
+                    concluir("Nenhuma cor visível encontrada.")
+                else:
+                    aba_montagem.after(10, verificar_pagina, indice + 1)
+            except Exception as erro:
+                concluir(str(erro), erro=True)
+
+        botao_cores.configure(state="disabled", text="Verificando…")
+        aba_montagem.after(10, verificar_pagina, 0)
+
+    botao_cores = ttk.Button(painel_fechamento, text="Verificar se há coloridos", command=verificar_original)
+    botao_cores.pack(anchor="w", pady=8)
+    def on_formato_change(*_args):
+        formato = formato_var.get()
+        previa.zoom = 1
+        previa.canvas.xview_moveto(0)
+        previa.canvas.yview_moveto(0)
+        if formato == "Automático":
+            frame_folha_auto.grid()
+        else:
+            frame_folha_auto.grid_remove()
+        if formato == "Personalizado":
+            frame_pers.grid()
+        else:
+            frame_pers.grid_remove()
+
+        medidas = PAPER_SIZES.get(formato)
+        if medidas:
+            medidas = orientar_folha(*medidas, orientacao_var.get())
+        dimensao_folha_label.configure(text=f"{medidas[0]} × {medidas[1]} mm" if medidas else "")
+
+
+    variaveis = {nome: valor for nome, valor in locals().items() if nome.endswith("_var")}
+    orientacao_var.trace_add("write", on_formato_change)
+    formato_var.trace_add("write", on_formato_change)
+    montagem_var.trace_add("write", on_montagem_change)
+    capa_orelha_var.trace_add("write", atualizar_capa)
+    capa_marcas_dobra_var.trace_add("write", atualizar_campos_marcas)
+    for variavel in (lombada_paginas_var, lombada_papel_var, lombada_manual_var, lombada_valor_var):
+        variavel.trace_add("write", atualizar_lombada)
+    atualizar_lombada()
+    on_formato_change()
+    on_montagem_change()
+    atualizar_capa()
+    atualizar_medida_capa()
+    for variavel in (
+        capa_usar_medida_var, livro_largura_var, livro_altura_var, lombada_paginas_var,
+        lombada_papel_var, lombada_manual_var, lombada_valor_var, capa_orelha_var, capa_orelha_lados_var, capa_orelha_mm_var,
+    ):
+        variavel.trace_add("write", atualizar_medida_capa)
+    for variavel in (
+        montagem_var, formato_var, orientacao_var, girar_cartao_var, espaco_var, largura_var, altura_var, margem_var, sangria_var,
+        sangria_mm_var, marcas_var, traco_var, recuo_var, espessura_var, marcas_dagua_var,
+        base_imposicao_var, manter_tamanho_original_var, alinhamento_x_var, alinhamento_y_var, deslocamento_x_var, deslocamento_y_var, giro_var,
+        comprimir_entrada_var, compressao_dpi_var, lombada_paginas_var, lombada_papel_var,
+        lombada_manual_var, lombada_valor_var, marca_modo_var, marca_texto_var, marca_tamanho_var,
+        marca_horizontal_var, marca_vertical_var,
+        capa_orelha_var, capa_orelha_lados_var, capa_orelha_mm_var, capa_marcas_dobra_var,
+        capa_usar_medida_var, livro_largura_var, livro_altura_var,
+    ):
+        variavel.trace_add("write", previa.agendar)
+
+
+    aba_montagem.bind("<Destroy>", lambda e: previa.fechar() if e.widget is aba_montagem else None, add="+")
+    previa.agendar()
 
 
 class RefazerTab(ttk.Frame):
