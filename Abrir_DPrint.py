@@ -1,4 +1,4 @@
-"""Lançador do GPrint para Windows. Publique o EXE ao lado das versões do GPrint."""
+"""Lançador do DPrint para Windows. Publique o EXE ao lado das versões do DPrint."""
 
 import ctypes
 from ctypes import wintypes
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,14 +16,52 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 
-PADRAO = re.compile(r"GPrint_(\d{8})_(\d{6})_(\d{3})\.exe", re.IGNORECASE)
-PASTA = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-ESTADO = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GPrint" / "versao_notificada.txt"
+PADRAO = re.compile(r"DPrint_(\d{8})_(\d{6})_(\d{3})\.exe", re.IGNORECASE)
+PASTA_LOCAL = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+PASTA_REDE = Path(r"Q:\___LISTA DE PRIORIDADES\GUILHERME\DPrint")
+ESTADO = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "DPrint" / "versao_notificada.txt"
+MANIFESTO = "DPrint_atual.txt"
 
 
 def listar_versoes(pasta):
-    versoes = [p for p in pasta.glob("GPrint_*.exe") if PADRAO.fullmatch(p.name) and p.is_file()]
+    versoes = [p for p in pasta.glob("DPrint_*.exe") if PADRAO.fullmatch(p.name) and p.is_file()]
     return sorted(versoes, key=lambda p: PADRAO.fullmatch(p.name).groups(), reverse=True)
+
+
+def versao_remota_atual(pasta):
+    """Lê o manifesto rápido; lista EXEs antigos como compatibilidade."""
+    try:
+        nome = (pasta / MANIFESTO).read_text(encoding="utf-8-sig").strip()
+        if Path(nome).name == nome and PADRAO.fullmatch(nome):
+            executavel = pasta / nome
+            if executavel.is_file():
+                return executavel
+    except OSError:
+        pass
+    versoes = listar_versoes(pasta)
+    return versoes[0] if versoes else None
+
+
+def copiar_versao(origem, pasta_destino):
+    """Copia a versão da rede para o computador e publica o arquivo localmente."""
+    pasta_destino.mkdir(parents=True, exist_ok=True)
+    destino = pasta_destino / origem.name
+    tamanho_origem = origem.stat().st_size
+    if destino.is_file() and destino.stat().st_size == tamanho_origem:
+        return destino
+    temporario = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=pasta_destino, prefix=origem.name + ".",
+                                         suffix=".part", delete=False) as arquivo:
+            temporario = Path(arquivo.name)
+        shutil.copyfile(origem, temporario)
+        if temporario.stat().st_size != tamanho_origem:
+            raise OSError("A cópia da atualização ficou incompleta. Tente novamente.")
+        os.replace(temporario, destino)
+        return destino
+    finally:
+        if temporario is not None:
+            temporario.unlink(missing_ok=True)
 
 
 def proteger_executavel(arquivo):
@@ -68,7 +107,7 @@ def memorizar_versao(versao):
             temporario.unlink(missing_ok=True)
 
 
-def janelas_gprint():
+def janelas_dprint():
     """Identifica janelas principais já visíveis no desktop desta estação."""
     user32 = ctypes.WinDLL("user32")
     callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -82,7 +121,7 @@ def janelas_gprint():
         if user32.IsWindowVisible(handle):
             titulo = ctypes.create_unicode_buffer(32)
             user32.GetWindowTextW(handle, titulo, len(titulo))
-            if titulo.value == "GPrint":
+            if titulo.value == "DPrint" or titulo.value.startswith("DPrint V"):
                 encontradas.add(handle)
         return True
 
@@ -93,22 +132,22 @@ def janelas_gprint():
 def main():
     janela = tk.Tk()
     janela.withdraw()
-    janela.title("Iniciando GPrint")
+    janela.title("Iniciando DPrint")
     janela.resizable(False, False)
     janela.configure(bg="#111a2c")
     quadro = tk.Frame(janela, bg="#111a2c", padx=32, pady=26)
     quadro.pack(fill="both", expand=True)
-    recursos = Path(getattr(sys, "_MEIPASS", PASTA))
-    for pasta in dict.fromkeys((recursos, PASTA)):
+    recursos = Path(getattr(sys, "_MEIPASS", PASTA_LOCAL))
+    for pasta in dict.fromkeys((recursos, PASTA_LOCAL)):
         try:
-            janela.iconbitmap(default=str(pasta / "GPrint.ico"))
+            janela.iconbitmap(default=str(pasta / "DPrint.ico"))
             break
         except tk.TclError:
             continue
     logo = None
-    for pasta in dict.fromkeys((recursos, PASTA)):
+    for pasta in dict.fromkeys((recursos, PASTA_LOCAL)):
         try:
-            imagem = tk.PhotoImage(file=str(pasta / "GPrint.png"))
+            imagem = tk.PhotoImage(file=str(pasta / "DPrint.png"))
             escala = max(1, (max(imagem.width(), imagem.height()) + 159) // 160)
             logo = imagem.subsample(escala, escala)
             break
@@ -116,7 +155,7 @@ def main():
             continue
     if logo:
         tk.Label(quadro, image=logo, bg="#111a2c").pack(pady=(0, 12))
-    tk.Label(quadro, text="GPrint", bg="#111a2c", fg="#f5f7fb",
+    tk.Label(quadro, text="DPrint", bg="#111a2c", fg="#f5f7fb",
              font=("Segoe UI", 24, "bold")).pack()
     destaque = tk.StringVar(value="Verificando versões")
     status = tk.StringVar(value="Consultando a pasta de versões na rede…")
@@ -146,11 +185,42 @@ def main():
         try:
             if sys.platform != "win32":
                 raise OSError("Execute o lançador no Windows.")
+            atual = None
             for tentativa in range(3):
-                versoes = listar_versoes(PASTA)
-                if not versoes:
-                    raise OSError(f"Nenhuma versão publicada foi encontrada em {PASTA}.")
-                atual = versoes[0]
+                versoes_locais = listar_versoes(PASTA_LOCAL)
+                local_atual = versoes_locais[0] if versoes_locais else None
+                consulta = queue.Queue(maxsize=1)
+
+                def consultar(resultado):
+                    try:
+                        resultado.put(versao_remota_atual(PASTA_REDE))
+                    except (OSError, UnicodeError):
+                        resultado.put(None)
+
+                threading.Thread(target=consultar, args=(consulta,), daemon=True).start()
+                try:
+                    remota_atual = consulta.get(timeout=1 if local_atual else 15)
+                except queue.Empty:
+                    remota_atual = None
+
+                if remota_atual and (local_atual is None or
+                        PADRAO.fullmatch(remota_atual.name).groups() > PADRAO.fullmatch(local_atual.name).groups()):
+                    eventos.put(("copiando", remota_atual.name))
+                    try:
+                        atual = copiar_versao(remota_atual, PASTA_LOCAL)
+                    except OSError:
+                        if local_atual is None:
+                            raise
+                        atual = local_atual
+                        eventos.put(("aviso", "A atualização não pôde ser copiada. Abrindo a versão instalada."))
+                elif local_atual:
+                    atual = local_atual
+                else:
+                    raise OSError(
+                        f"Não foi encontrada uma versão do DPrint na rede ({PASTA_REDE}) "
+                        f"nem no computador ({PASTA_LOCAL})."
+                    )
+
                 try:
                     protecao = proteger_executavel(atual)
                     break
@@ -164,28 +234,29 @@ def main():
                 anterior = ""
             nova = anterior != atual.name
             eventos.put(("versao", atual.name, nova))
-            ocupadas, indisponiveis = limpar_antigas(versoes[1:])
-            if ocupadas:
-                eventos.put(("aviso", "Versões anteriores estão bloqueadas. Feche e reabra o GPrint após terminar o lote."))
-            elif indisponiveis:
-                eventos.put(("aviso", "Algumas versões anteriores ficaram na rede. A exclusão depende das permissões."))
 
-            anteriores = janelas_gprint()
+            versoes_locais = listar_versoes(PASTA_LOCAL)
+            antigas = [arquivo for arquivo in versoes_locais if arquivo != atual]
+            ocupadas, indisponiveis = limpar_antigas(antigas)
+            if ocupadas:
+                eventos.put(("aviso", "Uma versão anterior ainda está em uso por outro processo deste computador."))
+            elif indisponiveis:
+                eventos.put(("aviso", "Algumas versões antigas não puderam ser removidas."))
+
+            anteriores = janelas_dprint()
             ambiente = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
-            processo = subprocess.Popen([str(atual)], cwd=PASTA, env=ambiente)
-            # O processo inicial do PyInstaller ainda precisa extrair e carregar o aplicativo.
+            processo = subprocess.Popen([str(atual)], cwd=PASTA_LOCAL, env=ambiente)
             inicio = time.monotonic()
-            tempo_minimo = 4 if nova or ocupadas or indisponiveis else 0.7
             janela_visivel = False
             while processo.poll() is None:
                 decorrido = time.monotonic() - inicio
-                janela_visivel = janela_visivel or bool(janelas_gprint() - anteriores)
-                if (janela_visivel and decorrido >= tempo_minimo) or decorrido >= 40:
+                janela_visivel = janela_visivel or bool(janelas_dprint() - anteriores)
+                if janela_visivel or decorrido >= 40:
                     break
                 time.sleep(0.2)
 
             if processo.poll() is not None and not janela_visivel:
-                raise OSError(f"O GPrint encerrou durante a abertura (código {processo.returncode}).")
+                raise OSError(f"O DPrint encerrou durante a abertura (código {processo.returncode}).")
             if nova and janela_visivel:
                 try:
                     memorizar_versao(atual.name)
@@ -207,10 +278,13 @@ def main():
         try:
             while True:
                 evento, *dados = eventos.get_nowait()
-                if evento == "versao":
+                if evento == "copiando":
+                    destaque.set("Preparando atualização")
+                    status.set(f"Copiando {dados[0]} para este computador…")
+                elif evento == "versao":
                     nome, nova = dados
-                    destaque.set("Nova versão disponível" if nova else "Versão atual")
-                    status.set(f"{nome}\nVerificando versões antigas e iniciando o GPrint…")
+                    destaque.set("Nova versão instalada" if nova else "Versão pronta")
+                    status.set(f"{nome}\nIniciando o DPrint…")
                 elif evento == "aviso":
                     aviso.set(dados[0])
                 elif evento == "ocultar":
@@ -219,14 +293,14 @@ def main():
                 elif evento == "erro":
                     barra.stop()
                     janela.deiconify()
-                    messagebox.showerror("GPrint · Falha ao abrir", dados[0], parent=janela)
+                    messagebox.showerror("DPrint · Falha ao abrir", dados[0], parent=janela)
                 elif evento == "fim":
                     janela.destroy()
                     return
         except queue.Empty:
             janela.after(100, atualizar)
 
-    # O lançador protege o EXE enquanto ele roda, inclusive após ocultar a tela.
+    # O lançador protege o EXE local enquanto ele roda, inclusive após ocultar a tela.
     janela.protocol("WM_DELETE_WINDOW", janela.withdraw)
     janela.after(100, atualizar)
     threading.Thread(target=abrir, daemon=False).start()

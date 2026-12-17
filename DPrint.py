@@ -7,6 +7,7 @@ import multiprocessing
 
 from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeout
 import shutil
+import glob
 import time
 import math
 import json
@@ -47,25 +48,74 @@ from contextlib import closing, suppress
 from tkinter import simpledialog
 
 # ============================================================================
-# GPRINT - CONFIGURACAO CENTRAL DA PRODUCAO
+# DPRINT - CONFIGURACAO CENTRAL DA PRODUCAO
 # Ajuste este diretório para localizar todos os bancos centrais da instalação.
 # Nao crie a pasta da rede automaticamente se o servidor estiver offline.
 # ============================================================================
-GPRINT_DIRETORIO_DADOS = r"\\192.168.200.253\producao\____REPOSITORIO GERAL POD\UICLAP\LOGS"
-GPRINT_BANCO_HISTORICO = os.path.join(GPRINT_DIRETORIO_DADOS, "impressoes.db")
-GPRINT_BANCO_EQUIPAMENTOS = os.path.join(GPRINT_DIRETORIO_DADOS, "equipamentos.db")
-GPRINT_BANCO_ACESSOS = os.path.join(GPRINT_DIRETORIO_DADOS, "ACESSOS", "acessos.db")
+DPRINT_PUBLICACAO = r"Q:\___LISTA DE PRIORIDADES\GUILHERME\DPrint"
+DPRINT_DIRETORIO_DADOS = r"\\192.168.200.253\producao\____REPOSITORIO GERAL POD\UICLAP\LOGS"
+DPRINT_BANCO_HISTORICO = os.path.join(DPRINT_DIRETORIO_DADOS, "impressoes.db")
+DPRINT_BANCO_EQUIPAMENTOS = os.path.join(DPRINT_DIRETORIO_DADOS, "equipamentos.db")
+DPRINT_BANCO_ACESSOS = os.path.join(DPRINT_DIRETORIO_DADOS, "ACESSOS", "acessos.db")
+
+
+def dprint_localizar_ghostscript():
+    """Procura o Ghostscript instalado junto ao DPrint ou no Windows."""
+    for nome in ("gswin64c", "gswin32c", "gs"):
+        encontrado = shutil.which(nome)
+        if encontrado:
+            return encontrado
+
+    raizes = []
+    if getattr(sys, "frozen", False):
+        raizes.append(Path(sys.executable).resolve().parent)
+    else:
+        raizes.append(Path(__file__).resolve().parent)
+    pasta_meipass = getattr(sys, "_MEIPASS", None)
+    if pasta_meipass:
+        raizes.append(Path(pasta_meipass))
+
+    candidatos = [Path(r"C:\Ghostscript\gswin64c.exe"), Path(r"C:\Ghostscript\bin\gswin64c.exe")]
+    for raiz in dict.fromkeys(raizes):
+        pasta_gs = raiz / "ghostscript"
+        candidatos.extend((pasta_gs / "bin" / "gswin64c.exe", pasta_gs / "bin" / "gswin32c.exe",
+                           pasta_gs / "gswin64c.exe", pasta_gs / "gswin32c.exe"))
+        for padrao in ("gswin64c.exe", "gswin32c.exe"):
+            candidatos.extend(Path(c) for c in glob.glob(str(pasta_gs / "**" / padrao), recursive=True))
+    for pasta in (Path(r"C:\Program Files\gs"), Path(r"C:\Program Files (x86)\gs")):
+        candidatos.extend(Path(c) for padrao in ("gswin64c.exe", "gswin32c.exe")
+                           for c in glob.glob(str(pasta / "gs*" / "bin" / padrao)))
+    return next((str(c) for c in candidatos if c.is_file()), None)
+
+
+def dprint_configurar_ghostscript():
+    caminho = dprint_localizar_ghostscript()
+    if not caminho:
+        return None
+    binario = Path(caminho).resolve()
+    raiz = binario.parent.parent if binario.parent.name.lower() == "bin" else binario.parent
+    diretorios = [raiz / "lib", raiz / "Resource", raiz / "Resource" / "Init",
+                  raiz / "Resource" / "Font", raiz / "Resource" / "CMap"]
+    caminhos = [str(p) for p in diretorios if p.is_dir()]
+    caminhos.extend(p for p in os.environ.get("GS_LIB", "").split(os.pathsep)
+                    if p and p not in caminhos)
+    if caminhos:
+        os.environ["GS_LIB"] = os.pathsep.join(caminhos)
+    return caminho
+
+
+DPRINT_GHOSTSCRIPT = dprint_configurar_ghostscript()
 # ============================================================================
-# GPRINT - BASE DO REFAZER (perdas e resultados), SEM ALTERAR MONTAGEM OU LPR
+# DPRINT - BASE DO REFAZER (perdas e resultados), SEM ALTERAR MONTAGEM OU LPR
 # Banco local por estacao para durabilidade + sincronizacao em lote para rede.
 # ============================================================================
-GPRINT_BANCO_REFAZER = os.path.join(GPRINT_DIRETORIO_DADOS, 'refazer.db')
-GPRINT_REFAZER_LOCAL = os.path.join(
+DPRINT_BANCO_REFAZER = os.path.join(DPRINT_DIRETORIO_DADOS, 'refazer.db')
+DPRINT_REFAZER_LOCAL = os.path.join(
     os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
     'GPrint', 'refazer_pendente.db'
 )
 
-GPRINT_REFAZER_CAMPOS = (
+DPRINT_REFAZER_CAMPOS = (
     'id', 'sessao_id', 'criado_em', 'atualizado_em', 'cliente', 'lote',
     'arquivo_original', 'codigo', 'tipo', 'quantidade', 'setor', 'operador',
     'maquina', 'fila_lpr', 'pdf_resultado', 'montagem_status',
@@ -111,9 +161,9 @@ def gprint_criar_schema_refazer(conexao, local=False):
             ON refazer_sincronizacao(pendente)''')
 
 
-class GPrintRefazerRepositorio:
+class DPrintRefazerRepositorio:
     """Grava primeiro no computador; envia em lote ao servidor, sem repetir LPR."""
-    def __init__(self, central=GPRINT_BANCO_REFAZER, local=GPRINT_REFAZER_LOCAL):
+    def __init__(self, central=DPRINT_BANCO_REFAZER, local=DPRINT_REFAZER_LOCAL):
         self.central = central
         self.local = local
         self._mutex = threading.RLock()
@@ -139,7 +189,7 @@ class GPrintRefazerRepositorio:
         self.preparar_local()
         dados.setdefault('id', str(uuid.uuid4()))
         agora = datetime.now().isoformat(timespec='microseconds')
-        colunas = GPRINT_REFAZER_CAMPOS
+        colunas = DPRINT_REFAZER_CAMPOS
         placeholders = ', '.join('?' for _ in colunas)
         updates = ', '.join(f'{col}=excluded.{col}' for col in colunas if col != 'id')
         sql = (f"INSERT INTO refazer_registros ({', '.join(colunas)}) "
@@ -182,7 +232,7 @@ class GPrintRefazerRepositorio:
                             (tamanho_lote,)).fetchall()
                         if not registros:
                             return total, ''
-                        colunas = GPRINT_REFAZER_CAMPOS
+                        colunas = DPRINT_REFAZER_CAMPOS
                         placeholders = ', '.join('?' for _ in colunas)
                         updates = ', '.join(
                             f'{c}=excluded.{c}' for c in colunas if c != 'id')
@@ -276,7 +326,7 @@ class GPrintRefazerRepositorio:
 
 
 # ============================================================================
-# GPRINT - HISTORICO EM LOTES / FILA LOCAL DURAVEL
+# DPRINT - HISTORICO EM LOTES / FILA LOCAL DURAVEL
 # Nao modifica imposicao de PDFs, montagem ou comandos LPR.
 # Cada evento e salvo PRIMEIRO no computador e transmitido em lotes ao final.
 # ============================================================================
@@ -285,30 +335,30 @@ from contextlib import contextmanager
 
 # O arquivo .lock continua compativel com as estacoes que usam versoes antigas.
 # A nova versao tenta uma gravacao CENTRAL por lote, nao por copia/PDF.
-GPRINT_ESPERA_TRAVA_SEGUNDOS = 20
-GPRINT_TAMANHO_LOTE_BANCO = 250
-GPRINT_AVISO_INTERVALO_SEGUNDOS = 120
-GPRINT_FILA_LOCAL = os.path.join(
+DPRINT_ESPERA_TRAVA_SEGUNDOS = 20
+DPRINT_TAMANHO_LOTE_BANCO = 250
+DPRINT_AVISO_INTERVALO_SEGUNDOS = 120
+DPRINT_FILA_LOCAL = os.path.join(
     os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
     'GPrint', 'historico_pendente.db'
 )
-_GPRINT_ULTIMOS_AVISOS = {}
-_GPRINT_AVISOS_MUTEX = threading.Lock()
-_GPRINT_SINCRONIZACAO_MUTEX = threading.Lock()
+_DPRINT_ULTIMOS_AVISOS = {}
+_DPRINT_AVISOS_MUTEX = threading.Lock()
+_DPRINT_SINCRONIZACAO_MUTEX = threading.Lock()
 
 
-class GPrintBancoIndisponivel(Exception):
+class DPrintBancoIndisponivel(Exception):
     """Diretorio da rede ou arquivo do banco central indisponivel."""
 
 
-class GPrintBancoOcupado(Exception):
+class DPrintBancoOcupado(Exception):
     """Outra estacao manteve a trava alem da espera."""
 
 
 def gprint_checar_banco_central(caminho):
     """Nao cria o banco central se a rede estiver fora do ar."""
     if not os.path.isdir(os.path.dirname(caminho)) or not os.path.isfile(caminho):
-        raise GPrintBancoIndisponivel('Banco central ou pasta de producao inacessivel')
+        raise DPrintBancoIndisponivel('Banco central ou pasta de producao inacessivel')
 
 
 def gprint_avisar_operador(root, tipo, detalhe=''):
@@ -317,14 +367,14 @@ def gprint_avisar_operador(root, tipo, detalhe=''):
     if tipo not in ('rede', 'local'):
         return
     agora = time.monotonic()
-    with _GPRINT_AVISOS_MUTEX:
-        ultimo = _GPRINT_ULTIMOS_AVISOS.get(tipo, -1e10)
-        if agora - ultimo < GPRINT_AVISO_INTERVALO_SEGUNDOS:
+    with _DPRINT_AVISOS_MUTEX:
+        ultimo = _DPRINT_ULTIMOS_AVISOS.get(tipo, -1e10)
+        if agora - ultimo < DPRINT_AVISO_INTERVALO_SEGUNDOS:
             return
-        _GPRINT_ULTIMOS_AVISOS[tipo] = agora
+        _DPRINT_ULTIMOS_AVISOS[tipo] = agora
 
     if tipo == 'rede':
-        titulo = 'GPrint - HISTORICO INDISPONIVEL'
+        titulo = 'DPrint - HISTORICO INDISPONIVEL'
         mensagem = (
             'Não foi possível acessar o banco de dados da produção.\n\n'
             'Verifique se a pasta "produção" está online e acessível.\n'
@@ -333,7 +383,7 @@ def gprint_avisar_operador(root, tipo, detalhe=''):
             'e serão reenviados na próxima sincronização com a rede disponível.'
         )
     else:
-        titulo = 'GPrint - FALHA AO GUARDAR HISTORICO'
+        titulo = 'DPrint - FALHA AO GUARDAR HISTORICO'
         mensagem = (
             'Não foi possível guardar o histórico neste computador.\n'
             'INFORME O GUILHERME imediatamente.\n\n'
@@ -356,7 +406,7 @@ def gprint_avisar_operador(root, tipo, detalhe=''):
 
 
 @contextmanager
-def gprint_lock_banco(caminho_lock, timeout=GPRINT_ESPERA_TRAVA_SEGUNDOS):
+def gprint_lock_banco(caminho_lock, timeout=DPRINT_ESPERA_TRAVA_SEGUNDOS):
     """Trava compativel entre estacoes, liberada somente por quem a criou."""
     identidade = f'{socket.gethostname()}|{os.getpid()}|{uuid.uuid4().hex}'
     inicio = time.monotonic()
@@ -376,7 +426,7 @@ def gprint_lock_banco(caminho_lock, timeout=GPRINT_ESPERA_TRAVA_SEGUNDOS):
             break
         except FileExistsError:
             if time.monotonic() - inicio >= timeout:
-                raise GPrintBancoOcupado('Banco ocupado por outra estacao')
+                raise DPrintBancoOcupado('Banco ocupado por outra estacao')
             time.sleep(random.uniform(0.15, 0.35))
     try:
         yield
@@ -394,7 +444,7 @@ def gprint_lock_banco(caminho_lock, timeout=GPRINT_ESPERA_TRAVA_SEGUNDOS):
             logging.exception('Nao foi possivel liberar trava do banco')
 
 
-_GPRINT_CRIAR_LOGS = """
+_DPRINT_CRIAR_LOGS = """
     CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         data_hora TEXT, lote TEXT, pilha TEXT, arquivo TEXT,
@@ -404,7 +454,7 @@ _GPRINT_CRIAR_LOGS = """
         envio_ok INTEGER DEFAULT 0, cliente TEXT DEFAULT ''
     )
 """
-_GPRINT_INSERIR_LOG = """
+_DPRINT_INSERIR_LOG = """
     INSERT INTO logs
     (data_hora, lote, pilha, arquivo, maquina, ip, formato, modo,
      quantidade, status, erro, copia, usuario, montagem_ok, envio_ok, cliente)
@@ -412,8 +462,8 @@ _GPRINT_INSERIR_LOG = """
 """
 
 
-def gprint_guardar_evento_local(dados, caminho_local=GPRINT_FILA_LOCAL):
-    """Commit local antes de retornar; sobrevive ao encerramento do GPrint."""
+def gprint_guardar_evento_local(dados, caminho_local=DPRINT_FILA_LOCAL):
+    """Commit local antes de retornar; sobrevive ao encerramento do DPrint."""
     pasta = os.path.dirname(caminho_local)
     os.makedirs(pasta, exist_ok=True)
     identificador = uuid.uuid4().hex
@@ -435,7 +485,7 @@ def gprint_guardar_evento_local(dados, caminho_local=GPRINT_FILA_LOCAL):
     return identificador
 
 
-def gprint_contar_pendentes(caminho_local=GPRINT_FILA_LOCAL):
+def gprint_contar_pendentes(caminho_local=DPRINT_FILA_LOCAL):
     if not os.path.isfile(caminho_local):
         return 0
     with sqlite3.connect(caminho_local, timeout=10) as conexao:
@@ -447,8 +497,8 @@ def gprint_contar_pendentes(caminho_local=GPRINT_FILA_LOCAL):
             raise
 
 
-def gprint_ler_pendentes(limite=GPRINT_TAMANHO_LOTE_BANCO,
-                        caminho_local=GPRINT_FILA_LOCAL):
+def gprint_ler_pendentes(limite=DPRINT_TAMANHO_LOTE_BANCO,
+                        caminho_local=DPRINT_FILA_LOCAL):
     if not os.path.isfile(caminho_local):
         return []
     with sqlite3.connect(caminho_local, timeout=10) as conexao:
@@ -464,7 +514,7 @@ def gprint_ler_pendentes(limite=GPRINT_TAMANHO_LOTE_BANCO,
 
 
 def gprint_criar_schema_impressoes(conexao):
-    conexao.execute(_GPRINT_CRIAR_LOGS)
+    conexao.execute(_DPRINT_CRIAR_LOGS)
     if not any(coluna[1] == 'cliente' for coluna in conexao.execute('PRAGMA table_info(logs)')):
         conexao.execute("ALTER TABLE logs ADD COLUMN cliente TEXT DEFAULT ''")
     conexao.execute("""
@@ -508,7 +558,7 @@ def gprint_gravar_lote_central(caminho_central, eventos):
                     dados.get('copia', ''), dados.get('usuario', ''),
                     dados.get('montagem_ok', 0), dados.get('envio_ok', 0), dados.get('cliente', '')
                 )
-                conexao.execute(_GPRINT_INSERIR_LOG, valores)
+                conexao.execute(_DPRINT_INSERIR_LOG, valores)
                 novos += 1
             conexao.commit()
             return novos
@@ -519,7 +569,7 @@ def gprint_gravar_lote_central(caminho_central, eventos):
             conexao.close()
 
 
-def gprint_remover_enviados_local(ids, caminho_local=GPRINT_FILA_LOCAL):
+def gprint_remover_enviados_local(ids, caminho_local=DPRINT_FILA_LOCAL):
     if not ids:
         return
     with sqlite3.connect(caminho_local, timeout=20) as conexao:
@@ -527,11 +577,11 @@ def gprint_remover_enviados_local(ids, caminho_local=GPRINT_FILA_LOCAL):
 
 
 def gprint_sincronizar_pendentes(central, root=None, emitir_log=None,
-                                caminho_local=GPRINT_FILA_LOCAL):
+                                caminho_local=DPRINT_FILA_LOCAL):
     """Tenta sincronizar a fila; nunca reenvia PDFs ou comandos LPR."""
     if emitir_log is None:
         emitir_log = lambda mensagem: logging.info('%s', mensagem)
-    if not _GPRINT_SINCRONIZACAO_MUTEX.acquire(blocking=False):
+    if not _DPRINT_SINCRONIZACAO_MUTEX.acquire(blocking=False):
         return 0  # Outra sincronizacao desta instancia esta em andamento.
     enviados = 0
     try:
@@ -543,11 +593,11 @@ def gprint_sincronizar_pendentes(central, root=None, emitir_log=None,
                 return enviados
             try:
                 gprint_gravar_lote_central(central, eventos)
-            except GPrintBancoOcupado:
+            except DPrintBancoOcupado:
                 # Nao incomoda operadores com arquivos .lock ou detalhes de banco.
                 emitir_log('Historico aguardando disponibilidade do banco central. Registros protegidos neste computador.')
                 return enviados
-            except (GPrintBancoIndisponivel, OSError) as e:
+            except (DPrintBancoIndisponivel, OSError) as e:
                 logging.warning('Historico: falha de rede ao sincronizar: %s', e)
                 gprint_avisar_operador(root, 'rede')
                 emitir_log('Historico aguardando rede de producao. Registros protegidos neste computador.')
@@ -575,7 +625,7 @@ def gprint_sincronizar_pendentes(central, root=None, emitir_log=None,
         gprint_avisar_operador(root, 'local')
         return enviados
     finally:
-        _GPRINT_SINCRONIZACAO_MUTEX.release()
+        _DPRINT_SINCRONIZACAO_MUTEX.release()
 
 
 def gprint_registrar_log_seguro(dados, central, local, root, emitir_log):
@@ -594,7 +644,7 @@ def gprint_verificar_banco_no_inicio(caminho, root):
     """Verificacao e recuperacao de eventos anteriores, sem travar a interface."""
     try:
         gprint_checar_banco_central(caminho)
-    except (OSError, GPrintBancoIndisponivel):
+    except (OSError, DPrintBancoIndisponivel):
         gprint_avisar_operador(root, 'rede')
         return
     if gprint_contar_pendentes():
@@ -663,7 +713,7 @@ DEFAULT_CONFIG = {
     "montagens_simultaneas_miolo": 1,
     "envios_lpr_simultaneos": 0,
 }
-GPRINT_CONFIG_ESTACAO = ('montagens_simultaneas_miolo', 'envios_lpr_simultaneos')
+DPRINT_CONFIG_ESTACAO = ('montagens_simultaneas_miolo', 'envios_lpr_simultaneos')
 
 
 def obter_montagens_simultaneas_miolo():
@@ -692,16 +742,16 @@ def obter_sangria_padrao_miolo():
 
 
 # ============================================================================
-# GPRINT - MONITOR VISUAL LEVE (CAPA E MIOLO)
+# DPRINT - MONITOR VISUAL LEVE (CAPA E MIOLO)
 # Apenas interface: nao interfere na montagem, nos PDFs nem no envio LPR.
 # A leitura de RAM usa API nativa do Windows, sem dependencia adicional.
 # ============================================================================
-GPRINT_RAM_INTERVALO_MS = 2000   # Consultar a cada 2 segundos (baixo custo)
-GPRINT_RAM_AMARELO_ACIMA = 70.0 # Amarelo acima de 70% ate 85%
-GPRINT_RAM_VERMELHO_ACIMA = 85.0 # Vermelho SOMENTE acima de 85%
+DPRINT_RAM_INTERVALO_MS = 2000   # Consultar a cada 2 segundos (baixo custo)
+DPRINT_RAM_AMARELO_ACIMA = 70.0 # Amarelo acima de 70% ate 85%
+DPRINT_RAM_VERMELHO_ACIMA = 85.0 # Vermelho SOMENTE acima de 85%
 
 
-class _GPrintMemoryStatusEx(ctypes.Structure):
+class _DPrintMemoryStatusEx(ctypes.Structure):
     """Estrutura WinAPI para obter o percentual de uso da RAM fisica total."""
     _fields_ = [
         ('dwLength', ctypes.c_ulong),
@@ -724,8 +774,8 @@ def gprint_percentual_ram_pc():
     """
     try:
         if os.name == 'nt':
-            status = _GPrintMemoryStatusEx()
-            status.dwLength = ctypes.sizeof(_GPrintMemoryStatusEx)
+            status = _DPrintMemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_DPrintMemoryStatusEx)
             if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
                 return None
             # Usar totais fisicos para permitir precisao decimal.
@@ -751,15 +801,15 @@ def gprint_prioridade_trabalhador():
             logging.debug('Não foi possível ajustar a prioridade do processo de montagem.')
 
 
-_GPRINT_PDF_LOCAL = threading.RLock()
-_GPRINT_LPR_ATIVOS = set()
-_GPRINT_LPR_CONDICAO = threading.Condition()
+_DPRINT_PDF_LOCAL = threading.RLock()
+_DPRINT_LPR_ATIVOS = set()
+_DPRINT_LPR_CONDICAO = threading.Condition()
 
 
 def gprint_pdf_local(funcao):
     @wraps(funcao)
     def executar(*args, **kwargs):
-        with _GPRINT_PDF_LOCAL:
+        with _DPRINT_PDF_LOCAL:
             return funcao(*args, **kwargs)
     return executar
 
@@ -767,17 +817,17 @@ def gprint_pdf_local(funcao):
 def gprint_executar_lpr(ip, comando, **opcoes):
     def disponivel():
         limite = CONFIG['envios_lpr_simultaneos']
-        return ip not in _GPRINT_LPR_ATIVOS and (not limite or len(_GPRINT_LPR_ATIVOS) < limite)
+        return ip not in _DPRINT_LPR_ATIVOS and (not limite or len(_DPRINT_LPR_ATIVOS) < limite)
 
-    with _GPRINT_LPR_CONDICAO:
-        _GPRINT_LPR_CONDICAO.wait_for(disponivel)
-        _GPRINT_LPR_ATIVOS.add(ip)
+    with _DPRINT_LPR_CONDICAO:
+        _DPRINT_LPR_CONDICAO.wait_for(disponivel)
+        _DPRINT_LPR_ATIVOS.add(ip)
     try:
         return subprocess.run(comando, **opcoes)
     finally:
-        with _GPRINT_LPR_CONDICAO:
-            _GPRINT_LPR_ATIVOS.remove(ip)
-            _GPRINT_LPR_CONDICAO.notify_all()
+        with _DPRINT_LPR_CONDICAO:
+            _DPRINT_LPR_ATIVOS.remove(ip)
+            _DPRINT_LPR_CONDICAO.notify_all()
 
 
 def gprint_exibir_lote_log(fila, widget):
@@ -804,9 +854,9 @@ def gprint_cor_ram(percentual):
     """Semaforo: verde ate 70%, amarelo acima de 70%, vermelho acima de 85%."""
     if percentual is None:
         return 'secondary'
-    if percentual > GPRINT_RAM_VERMELHO_ACIMA:
+    if percentual > DPRINT_RAM_VERMELHO_ACIMA:
         return 'danger'
-    if percentual > GPRINT_RAM_AMARELO_ACIMA:
+    if percentual > DPRINT_RAM_AMARELO_ACIMA:
         return 'warning'
     return 'success'
 
@@ -818,7 +868,7 @@ def gprint_tempo_minutos(segundos):
     return f'{minutos:02d}min {segundos_restantes:02d}s'
 
 
-class GPrintIndicadoresAndamento:
+class DPrintIndicadoresAndamento:
     """Indicadores comuns nas abas Capa/Miolo, com timers do Tkinter.
 
     Nao cria threads, nao consulta a rede e nao altera a rotina de processamento.
@@ -869,7 +919,7 @@ class GPrintIndicadoresAndamento:
             self.barra_ram.configure(bootstyle=cor)
             self.valor_ram.configure(bootstyle=cor)
             self._cor_atual = cor
-        self._ram_after = self.quadro.after(GPRINT_RAM_INTERVALO_MS, self._atualizar_ram)
+        self._ram_after = self.quadro.after(DPRINT_RAM_INTERVALO_MS, self._atualizar_ram)
 
     def iniciar(self):
         self.inicio = time.monotonic()
@@ -912,14 +962,14 @@ class GPrintIndicadoresAndamento:
 # ============================================================================
 # CADASTRO CENTRAL DE EQUIPAMENTOS E FILAS (SQLite independente do historico)
 # ============================================================================
-GPRINT_MODOS_PASTAS_REFAZER = {
+DPRINT_MODOS_PASTAS_REFAZER = {
     'clientes': 'Clientes com planilhas',
     'clientes_pdf': 'Clientes com PDFs',
     'planilha': 'Lotes com planilha',
     'pdf': 'Lotes com PDFs',
     'uiclap_legado': 'Planilha UICLAP antiga',
 }
-GPRINT_PASTAS_REFAZER_INICIAIS = (
+DPRINT_PASTAS_REFAZER_INICIAIS = (
     (0, 'POD', r"\\192.168.200.253\producao\____REPOSITORIO GERAL POD\_CAPAS DE POD AGRUPADAS", 'clientes'),
     (1, 'uiclap', r"\\Sp-dek-srvap-07\api_docuprint", 'pdf'),
     (2, 'uiclap antigo', r"\\192.168.200.253\producao\____REPOSITORIO GERAL POD\UICLAP\LOTES", 'uiclap_legado'),
@@ -929,12 +979,12 @@ GPRINT_PASTAS_REFAZER_INICIAIS = (
 )
 
 
-GPRINT_TRATAMENTOS_SETORES = {
+DPRINT_TRATAMENTOS_SETORES = {
     'padrao': 'Padrão',
     'comprimir_miolo': 'Comprimir miolo',
     'curvas': 'Converter em curvas',
 }
-GPRINT_SETORES_REFAZER_INICIAIS = (
+DPRINT_SETORES_REFAZER_INICIAIS = (
     ('PRE-IMPRESSÃO', 'comprimir_miolo'),
     ('PROBLEMA DE FONTE', 'curvas'),
     ('IMPRESSÃO', 'padrao'),
@@ -950,20 +1000,20 @@ GPRINT_SETORES_REFAZER_INICIAIS = (
 )
 
 
-class GPrintCadastroErro(Exception):
+class DPrintCadastroErro(Exception):
     pass
 
 
-class GPrintEquipamentosRepository:
+class DPrintEquipamentosRepository:
     '''Cadastro central compartilhado pelas estacoes. Sem acesso a impressoras.'''
-    def __init__(self, db_path=GPRINT_BANCO_EQUIPAMENTOS):
+    def __init__(self, db_path=DPRINT_BANCO_EQUIPAMENTOS):
         self.db_path = db_path
 
     @contextmanager
     def _conectar(self):
         pasta = os.path.dirname(self.db_path)
         if not os.path.isdir(pasta):
-            raise GPrintCadastroErro('A pasta producao esta indisponivel na rede.')
+            raise DPrintCadastroErro('A pasta producao esta indisponivel na rede.')
         conexao = None
         try:
             conexao = sqlite3.connect(self.db_path, timeout=15)
@@ -972,7 +1022,7 @@ class GPrintEquipamentosRepository:
             conexao.execute('PRAGMA busy_timeout = 15000')
             yield conexao
         except (sqlite3.Error, OSError) as exc:
-            raise GPrintCadastroErro('Nao foi possivel acessar equipamentos.db: ' + str(exc)) from exc
+            raise DPrintCadastroErro('Nao foi possivel acessar equipamentos.db: ' + str(exc)) from exc
         finally:
             if conexao is not None:
                 conexao.close()
@@ -1025,7 +1075,7 @@ class GPrintEquipamentosRepository:
                     conn.execute('DROP TABLE pastas_clientes_refazer_anterior')
                 conn.executemany(
                     'INSERT OR IGNORE INTO pastas_clientes_refazer(slot, nome, caminho, modo) VALUES (?, ?, ?, ?)',
-                    GPRINT_PASTAS_REFAZER_INICIAIS if pastas_iniciais
+                    DPRINT_PASTAS_REFAZER_INICIAIS if pastas_iniciais
                     else [(slot, '', '', 'clientes') for slot in range(6)])
 
                 setor_novo = conn.execute(
@@ -1039,7 +1089,7 @@ class GPrintEquipamentosRepository:
                 )""")
                 if setor_novo and pastas_iniciais:
                     conn.executemany('INSERT INTO setores_refazer(nome, tratamento) VALUES (?, ?)',
-                                     GPRINT_SETORES_REFAZER_INICIAIS)
+                                     DPRINT_SETORES_REFAZER_INICIAIS)
 
     def listar_setores(self, incluir_inativos=False):
         sql = 'SELECT id, nome, tratamento, ativo FROM setores_refazer'
@@ -1052,7 +1102,7 @@ class GPrintEquipamentosRepository:
         nome = nome.strip().upper()
         if not nome or len(nome) > 80:
             raise ValueError('Informe um nome de setor com até 80 caracteres.')
-        if tratamento not in GPRINT_TRATAMENTOS_SETORES:
+        if tratamento not in DPRINT_TRATAMENTOS_SETORES:
             raise ValueError('Selecione um tratamento de PDF válido.')
         campos = nome, tratamento, int(bool(ativo))
         with self._conectar() as conn, conn:
@@ -1090,7 +1140,7 @@ class GPrintEquipamentosRepository:
             caminho = ntpath.normpath(caminho)
             if not ntpath.splitdrive(caminho)[0] or not ntpath.isabs(caminho):
                 raise ValueError(f'{nome or "Pasta adicional"}: informe um caminho completo de rede ou disco.')
-            if modo not in GPRINT_MODOS_PASTAS_REFAZER or (slot == 0 and modo not in ('clientes', 'clientes_pdf')):
+            if modo not in DPRINT_MODOS_PASTAS_REFAZER or (slot == 0 and modo not in ('clientes', 'clientes_pdf')):
                 raise ValueError('Selecione uma estrutura válida para a pasta.')
             if not nome:
                 raise ValueError(f'Informe o nome da pasta no espaço {slot}.')
@@ -1151,7 +1201,7 @@ class GPrintEquipamentosRepository:
                     cur = conn.execute('INSERT INTO equipamentos(nome,ip,tipo) VALUES(?,?,?)',
                                        (nome,ip,tipo))
                     return cur.lastrowid
-        except GPrintCadastroErro:
+        except DPrintCadastroErro:
             raise
 
     def alterar_ativo_equipamento(self, equipamento_id, ativo):
@@ -1176,7 +1226,7 @@ class GPrintEquipamentosRepository:
                                           VALUES(?,?,?,?)''',
                                        (equipamento_id,nome,descricao.strip(),int(bool(ignorar_folha_obra))))
                     return cur.lastrowid
-        except GPrintCadastroErro:
+        except DPrintCadastroErro:
             raise
 
     def alterar_ativo_fila(self, fila_id, ativo):
@@ -1277,7 +1327,7 @@ def gprint_centralizar_janela(janela, parent=None, largura=None, altura=None):
     janela.deiconify()
 
 
-class GPrintGerenciadorFilas(tk.Toplevel):
+class DPrintGerenciadorFilas(tk.Toplevel):
     """Janela de filas de UMA maquina, visivel somente apos senha administrativa."""
     def __init__(self, cadastro, equipamento):
         super().__init__(cadastro)
@@ -1286,7 +1336,7 @@ class GPrintGerenciadorFilas(tk.Toplevel):
         self.equipamento = equipamento.copy()
         self.filas = {}
         self.fila_id = None
-        self.title('GPrint - Filas de ' + equipamento['nome'])
+        self.title('DPrint - Filas de ' + equipamento['nome'])
         self.geometry('980x650')
         self.minsize(730, 470)
         self.transient(cadastro.winfo_toplevel())
@@ -1391,7 +1441,7 @@ class GPrintGerenciadorFilas(tk.Toplevel):
                 self.tabela.see(anterior)
                 self.selecionar()
         except Exception as exc:
-            messagebox.showerror('GPrint - Filas', f'Nao foi possivel consultar as filas.\n{exc}',parent=self)
+            messagebox.showerror('DPrint - Filas', f'Nao foi possivel consultar as filas.\n{exc}',parent=self)
 
     def nova(self):
         self.fila_id=None
@@ -1416,25 +1466,25 @@ class GPrintGerenciadorFilas(tk.Toplevel):
                 self.equipamento['id'],self.nome_var.get(),self.descricao_var.get(),
                 self.ignorar_var.get(),self.fila_id)
             self.atualizar()
-            messagebox.showinfo('GPrint - Filas','Fila salva com sucesso.',parent=self)
+            messagebox.showinfo('DPrint - Filas','Fila salva com sucesso.',parent=self)
         except Exception as exc:
-            messagebox.showerror('GPrint - Filas',str(exc),parent=self)
+            messagebox.showerror('DPrint - Filas',str(exc),parent=self)
 
     def alternar(self):
         fila=self.filas.get(str(self.fila_id))
         if fila is None:
-            messagebox.showwarning('GPrint - Filas','Selecione uma fila.',parent=self)
+            messagebox.showwarning('DPrint - Filas','Selecione uma fila.',parent=self)
             return
         try:
             self.repo.alterar_ativo_fila(fila['id'],not bool(fila['ativo']))
             self.atualizar()
         except Exception as exc:
-            messagebox.showerror('GPrint - Filas',str(exc),parent=self)
+            messagebox.showerror('DPrint - Filas',str(exc),parent=self)
 
     def excluir(self):
         fila=self.filas.get(str(self.fila_id))
         if fila is None:
-            messagebox.showwarning('GPrint - Filas','Selecione uma fila.',parent=self)
+            messagebox.showwarning('DPrint - Filas','Selecione uma fila.',parent=self)
             return
         if not messagebox.askyesno('Confirmar exclusao',
                 f"Excluir definitivamente a fila '{fila['nome']}' de {self.equipamento['nome']}?",
@@ -1444,17 +1494,17 @@ class GPrintGerenciadorFilas(tk.Toplevel):
             self.nova()
             self.atualizar()
         except Exception as exc:
-            messagebox.showerror('GPrint - Filas',str(exc),parent=self)
+            messagebox.showerror('DPrint - Filas',str(exc),parent=self)
 
     def importar(self):
         nomes=self.texto_lote.get('1.0','end').splitlines()
         try:
             inseridos,ignorados=self.repo.cadastrar_filas_em_lote(self.equipamento['id'],nomes)
             self.atualizar()
-            messagebox.showinfo('GPrint - Filas',
+            messagebox.showinfo('DPrint - Filas',
                 f'{inseridos} fila(s) cadastrada(s).\n{ignorados} ja existente(s) ou duplicada(s).',parent=self)
         except Exception as exc:
-            messagebox.showerror('GPrint - Filas',str(exc),parent=self)
+            messagebox.showerror('DPrint - Filas',str(exc),parent=self)
 
     def fechar(self):
         try:self.grab_release()
@@ -1462,7 +1512,7 @@ class GPrintGerenciadorFilas(tk.Toplevel):
         self.destroy()
 
 
-class GPrintCadastroEquipamentosTab(ttk.Frame):
+class DPrintCadastroEquipamentosTab(ttk.Frame):
     """Equipamentos administrados dentro das Configuracoes protegidas por senha."""
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -1521,7 +1571,7 @@ class GPrintCadastroEquipamentosTab(ttk.Frame):
                   bootstyle=SECONDARY).grid(row=2,column=0,sticky='w',padx=15,pady=8)
 
     def _erro(self, exc):
-        messagebox.showerror('GPrint - Equipamentos',
+        messagebox.showerror('DPrint - Equipamentos',
                              f'Nao foi possivel concluir a operacao.\n{exc}',parent=self)
 
     def atualizar(self):
@@ -1566,7 +1616,7 @@ class GPrintCadastroEquipamentosTab(ttk.Frame):
             self.equipamento_id=self.app.repositorio_equipamentos.salvar_equipamento(
                 self.nome_var.get(),self.ip_var.get(),self.tipo_var.get(),self.equipamento_id)
             self.atualizar()
-            messagebox.showinfo('GPrint','Equipamento salvo no cadastro central.',parent=self)
+            messagebox.showinfo('DPrint','Equipamento salvo no cadastro central.',parent=self)
         except Exception as exc:self._erro(exc)
 
     def alternar_equipamento(self):
@@ -1591,16 +1641,16 @@ class GPrintCadastroEquipamentosTab(ttk.Frame):
     def gerenciar_filas(self):
         row=self.equipamentos.get(str(self.equipamento_id))
         if row is None:
-            messagebox.showwarning('GPrint - Filas',
+            messagebox.showwarning('DPrint - Filas',
                                    'Selecione um equipamento primeiro.',parent=self)
             return
         if self._janela_filas is not None and self._janela_filas.winfo_exists():
             self._janela_filas.lift()
             self._janela_filas.focus_set()
             return
-        self._janela_filas=GPrintGerenciadorFilas(self,row)
+        self._janela_filas=DPrintGerenciadorFilas(self,row)
 
-class GPrintCadastroSetoresTab(ttk.Frame):
+class DPrintCadastroSetoresTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=14)
         self.app = app
@@ -1608,7 +1658,7 @@ class GPrintCadastroSetoresTab(ttk.Frame):
         self.dados = {}
         self.setor_id = None
         self.nome = tk.StringVar()
-        self.tratamento = tk.StringVar(value=GPRINT_TRATAMENTOS_SETORES['padrao'])
+        self.tratamento = tk.StringVar(value=DPRINT_TRATAMENTOS_SETORES['padrao'])
         self.ativo = tk.BooleanVar(value=True)
         self.columnconfigure(1, weight=1)
         self.rowconfigure(3, weight=1)
@@ -1617,7 +1667,7 @@ class GPrintCadastroSetoresTab(ttk.Frame):
         entrada.grid(row=0, column=1, sticky='ew')
         ttk.Label(self, text='Tratamento do PDF').grid(row=1, column=0, sticky='w', pady=6)
         ttk.Combobox(self, textvariable=self.tratamento, state='readonly',
-                     values=list(GPRINT_TRATAMENTOS_SETORES.values())).grid(row=1, column=1, sticky='ew')
+                     values=list(DPRINT_TRATAMENTOS_SETORES.values())).grid(row=1, column=1, sticky='ew')
         acoes = ttk.Frame(self)
         acoes.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(3, 10))
         ttk.Button(acoes, text='Novo setor', command=self._novo).pack(side='left')
@@ -1646,7 +1696,7 @@ class GPrintCadastroSetoresTab(ttk.Frame):
         if selecionados:
             self.lista.selection_remove(*selecionados)
         self.nome.set('')
-        self.tratamento.set(GPRINT_TRATAMENTOS_SETORES['padrao'])
+        self.tratamento.set(DPRINT_TRATAMENTOS_SETORES['padrao'])
         self.ativo.set(True)
 
     def _selecionar(self, _event=None):
@@ -1655,39 +1705,39 @@ class GPrintCadastroSetoresTab(ttk.Frame):
             setor = self.dados[selecao[0]]
             self.setor_id = setor['id']
             self.nome.set(setor['nome'])
-            self.tratamento.set(GPRINT_TRATAMENTOS_SETORES[setor['tratamento']])
+            self.tratamento.set(DPRINT_TRATAMENTOS_SETORES[setor['tratamento']])
             self.ativo.set(bool(setor['ativo']))
 
     def atualizar(self, setor_id=None):
         try:
             setores = self.repo.listar_setores(incluir_inativos=True)
-        except GPrintCadastroErro as erro:
-            messagebox.showerror('GPrint - Setores', str(erro), parent=self)
+        except DPrintCadastroErro as erro:
+            messagebox.showerror('DPrint - Setores', str(erro), parent=self)
             return
         self._novo()
         self.lista.delete(*self.lista.get_children())
         self.dados = {str(r['id']): r for r in setores}
         for iid, setor in self.dados.items():
             self.lista.insert('', 'end', iid=iid, values=(
-                setor['nome'], GPRINT_TRATAMENTOS_SETORES[setor['tratamento']],
+                setor['nome'], DPRINT_TRATAMENTOS_SETORES[setor['tratamento']],
                 'Ativo' if setor['ativo'] else 'Inativo'))
         if str(setor_id) in self.dados:
             self.lista.selection_set(str(setor_id))
             self._selecionar()
 
     def _salvar(self):
-        tratamento = next(codigo for codigo, rotulo in GPRINT_TRATAMENTOS_SETORES.items()
+        tratamento = next(codigo for codigo, rotulo in DPRINT_TRATAMENTOS_SETORES.items()
                           if rotulo == self.tratamento.get())
         try:
             setor_id = self.repo.salvar_setor(self.nome.get(), tratamento, self.ativo.get(), self.setor_id)
-        except (GPrintCadastroErro, ValueError) as erro:
-            messagebox.showerror('GPrint - Setores', str(erro), parent=self)
+        except (DPrintCadastroErro, ValueError) as erro:
+            messagebox.showerror('DPrint - Setores', str(erro), parent=self)
             return
         self.atualizar(setor_id)
         self.app.aba_refazer.atualizar_setores_refazer()
 
 
-class GPrintCadastroPastasRefazerTab(ttk.Frame):
+class DPrintCadastroPastasRefazerTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=14)
         self.app = app
@@ -1709,7 +1759,7 @@ class GPrintCadastroPastasRefazerTab(ttk.Frame):
             ttk.Label(self, text=label).grid(row=linha, column=0, sticky='w', padx=(0, 8), pady=4)
             ttk.Entry(self, textvariable=nome, width=16).grid(row=linha, column=1, sticky='ew', padx=(0, 8))
             ttk.Entry(self, textvariable=caminho, width=22).grid(row=linha, column=2, sticky='ew', padx=(0, 8))
-            tipos = GPRINT_MODOS_PASTAS_REFAZER
+            tipos = DPRINT_MODOS_PASTAS_REFAZER
             estruturas = list(tipos.values()) if slot else [tipos['clientes'], tipos['clientes_pdf']]
             ttk.Combobox(self, textvariable=modo, values=estruturas, width=22,
                          state='readonly').grid(
@@ -1732,42 +1782,42 @@ class GPrintCadastroPastasRefazerTab(ttk.Frame):
     def atualizar(self):
         try:
             dados = self.repo.listar_pastas_refazer()
-        except GPrintCadastroErro as erro:
+        except DPrintCadastroErro as erro:
             self.versao = None
             self.salvar.configure(state='disabled')
-            messagebox.showerror('GPrint - Pastas de clientes', str(erro), parent=self)
+            messagebox.showerror('DPrint - Pastas de clientes', str(erro), parent=self)
             return
         self.versao = dados
         self.salvar.configure(state='normal')
         for pasta, (nome, caminho, modo) in zip(dados, self.campos):
             nome.set(pasta['nome'])
             caminho.set(pasta['caminho'])
-            modo.set(GPRINT_MODOS_PASTAS_REFAZER[pasta['modo']])
+            modo.set(DPRINT_MODOS_PASTAS_REFAZER[pasta['modo']])
 
     def _salvar(self):
-        codigos = {rotulo: codigo for codigo, rotulo in GPRINT_MODOS_PASTAS_REFAZER.items()}
+        codigos = {rotulo: codigo for codigo, rotulo in DPRINT_MODOS_PASTAS_REFAZER.items()}
         pastas = [
             dict(slot=slot, nome=nome.get(), caminho=caminho.get(), modo=codigos.get(modo.get()))
             for slot, (nome, caminho, modo) in enumerate(self.campos)
         ]
         try:
             self.repo.salvar_pastas_refazer(pastas, self.versao)
-        except (ValueError, GPrintCadastroErro) as erro:
-            messagebox.showerror('GPrint - Pastas de clientes', str(erro), parent=self)
+        except (ValueError, DPrintCadastroErro) as erro:
+            messagebox.showerror('DPrint - Pastas de clientes', str(erro), parent=self)
             return
         self.atualizar()
         self.app.aba_refazer.carregar_clientes(recarregar=True)
-        messagebox.showinfo('GPrint - Pastas de clientes', 'Cadastro atualizado.', parent=self)
+        messagebox.showinfo('DPrint - Pastas de clientes', 'Cadastro atualizado.', parent=self)
 
 
-class GPrintBancosAdministrativos:
-    """Backups externos e restauração dos bancos centrais do GPrint."""
+class DPrintBancosAdministrativos:
+    """Backups externos e restauração dos bancos centrais do DPrint."""
     def __init__(self, equipamentos):
         self.equipamentos = equipamentos
         self.caminhos = {
             'equipamentos.db': Path(equipamentos.db_path),
-            'impressoes.db': Path(GPRINT_BANCO_HISTORICO),
-            'refazer.db': Path(GPRINT_BANCO_REFAZER),
+            'impressoes.db': Path(DPRINT_BANCO_HISTORICO),
+            'refazer.db': Path(DPRINT_BANCO_REFAZER),
         }
 
     @staticmethod
@@ -1781,7 +1831,7 @@ class GPrintBancosAdministrativos:
 
     def gerar_pacote(self, pasta_destino, vazio=False, *, acessos=None, admin=None):
         pasta_destino = Path(pasta_destino)
-        tipo = 'GPrint_bancos_vazios' if vazio else 'GPrint_backup'
+        tipo = 'DPrint_bancos_vazios' if vazio else 'DPrint_backup'
         destino = pasta_destino / f'{tipo}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}'
         with tempfile.TemporaryDirectory(prefix='gprint_', dir=pasta_destino) as temporario:
             pasta = Path(temporario) / 'bancos'
@@ -1804,7 +1854,7 @@ class GPrintBancosAdministrativos:
 
     @staticmethod
     def _preparar_bancos(caminhos, vazio=False):
-        GPrintEquipamentosRepository(caminhos['equipamentos.db']).preparar_banco(pastas_iniciais=not vazio)
+        DPrintEquipamentosRepository(caminhos['equipamentos.db']).preparar_banco(pastas_iniciais=not vazio)
         for nome, criar_schema in (
             ('impressoes.db', gprint_criar_schema_impressoes), ('refazer.db', gprint_criar_schema_refazer)
         ):
@@ -1837,7 +1887,7 @@ class GPrintBancosAdministrativos:
                 'id', 'data_hora', 'lote', 'pilha', 'arquivo', 'maquina', 'ip', 'formato',
                 'modo', 'quantidade', 'status', 'erro', 'copia', 'usuario', 'montagem_ok', 'envio_ok')),
             ('impressoes', 'gprint_ids_recebidos', ('evento_id', 'data_hora')),
-            ('refazer', 'refazer_registros', GPRINT_REFAZER_CAMPOS),
+            ('refazer', 'refazer_registros', DPRINT_REFAZER_CAMPOS),
         )
         aliases = dict(zip(self.caminhos, ('main', 'impressoes', 'refazer')))
         self._preparar_bancos(self.caminhos)
@@ -1893,11 +1943,11 @@ class GPrintBancosAdministrativos:
         return tem_acessos
 
 
-class GPrintBancoAdministrativoTab(ttk.Frame):
+class DPrintBancoAdministrativoTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=18)
         self.app = app
-        self.bancos = GPrintBancosAdministrativos(app.repositorio_equipamentos)
+        self.bancos = DPrintBancosAdministrativos(app.repositorio_equipamentos)
         self.columnconfigure(0, weight=1)
         ttk.Label(self, text='Bancos centrais da pasta LOGS', font=('Segoe UI', 12, 'bold')).grid(
             row=0, column=0, columnspan=2, sticky='w')
@@ -1929,16 +1979,16 @@ class GPrintBancoAdministrativoTab(ttk.Frame):
                 return
             pasta = self.bancos.gerar_pacote(destino, vazio=vazio,
                                             acessos=self.app.acessos, admin=self.app.conta)
-        except (ValueError, GPrintCadastroErro, OSError, sqlite3.Error) as erro:
+        except (ValueError, DPrintCadastroErro, OSError, sqlite3.Error) as erro:
             messagebox.showerror(titulo, str(erro), parent=self)
         else:
             messagebox.showinfo(titulo, f'Arquivos salvos em:\n{pasta}', parent=self)
 
     def _importar(self):
         origem = filedialog.askdirectory(
-            parent=self, title='Selecione a pasta do backup do GPrint')
+            parent=self, title='Selecione a pasta do backup do DPrint')
         if not origem or not messagebox.askyesno(
-            'GPrint - Confirmar restauração',
+            'DPrint - Confirmar restauração',
             'Substituir os cadastros, o histórico de impressões e os registros de retrabalho '
             'pelos dados da pasta selecionada? Se houver dados de acesso, contas de operadores '
             'com o mesmo login serão atualizadas. O administrador atual será preservado.\n\n'
@@ -1953,30 +2003,43 @@ class GPrintBancoAdministrativoTab(ttk.Frame):
                 origem, acessos=self.app.acessos, admin=self.app.conta)
             if restaurou_acessos:
                 self.app.atualizar_horario_saida(self.app.acessos.verificar_sessao(self.app.conta))
-        except (ValueError, GPrintCadastroErro, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Importar bancos', str(erro), parent=self)
+        except (ValueError, DPrintCadastroErro, OSError, sqlite3.Error) as erro:
+            messagebox.showerror('DPrint - Importar bancos', str(erro), parent=self)
             return
         self.app.aba_config.atualizar_cadastros_apos_importacao()
         mensagem = 'Os bancos operacionais foram restaurados.'
         if restaurou_acessos:
             mensagem += ('\nUsuários, política de sessão e limites do Miolo também foram recuperados. '
                          'Habilite novamente a troca de senha pelo perfil para os operadores que precisarem.')
-        messagebox.showinfo('GPrint - Importar bancos', mensagem, parent=self)
+        messagebox.showinfo('DPrint - Importar bancos', mensagem, parent=self)
 
 
 # A base de acesso fica em uma pasta com permissões próprias.
-GPRINT_PERFIS = {
+DPRINT_PERFIS = {
     'impressao': 'Impressão',
     'preimpressao': 'Pré-impressão',
     'admin': 'Administrador',
 }
-GPRINT_VERSAO_EXE = re.compile(r'GPrint_(\d{8})_(\d{6})_(\d{3})\.exe', re.IGNORECASE)
-GPRINT_INTERVALO_SESSAO = 3600
-GPRINT_VERSAO = '16'
+DPRINT_VERSAO_EXE = re.compile(r'DPrint_(\d{8})_(\d{6})_(\d{3})\.exe', re.IGNORECASE)
+DPRINT_INTERVALO_SESSAO = 3600
+
+
+def dprint_ler_versao():
+    """Lê a versão única do app, tanto no Python quanto no EXE empacotado."""
+    raiz = Path(getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__))))
+    arquivo = raiz / 'VERSAO_DPRINT.txt'
+    try:
+        versao = arquivo.read_text(encoding='utf-8-sig').strip()
+    except (OSError, UnicodeError):
+        return '0.16.0'
+    return versao if re.fullmatch(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)', versao) else '0.16.0'
+
+
+DPRINT_VERSAO = dprint_ler_versao()
 
 
 @dataclass(frozen=True)
-class GPrintConta:
+class DPrintConta:
     login: str
     perfil: str
     revisao: int
@@ -1992,8 +2055,8 @@ class GPrintConta:
         return self.perfil in ('admin', 'preimpressao')
 
 
-class GPrintAcessos:
-    def __init__(self, caminho=GPRINT_BANCO_ACESSOS):
+class DPrintAcessos:
+    def __init__(self, caminho=DPRINT_BANCO_ACESSOS):
         self.caminho = Path(caminho)
 
     @contextmanager
@@ -2056,7 +2119,7 @@ class GPrintAcessos:
     @staticmethod
     def _conta(linha, revisao_senha=''):
         nome = linha['nome'] if 'nome' in linha.keys() else ''
-        return GPrintConta(linha['login'], linha['perfil'], linha['revisao'], nome, revisao_senha)
+        return DPrintConta(linha['login'], linha['perfil'], linha['revisao'], nome, revisao_senha)
 
     @staticmethod
     def _troca_pessoal(linha):
@@ -2262,7 +2325,7 @@ class GPrintAcessos:
 
     def salvar(self, admin, login, perfil, ativo=True, senha=None, criar=False):
         login = self._login(login)
-        if perfil not in GPRINT_PERFIS or (perfil == 'admin' and not criar):
+        if perfil not in DPRINT_PERFIS or (perfil == 'admin' and not criar):
             raise ValueError('Para alterar um perfil existente, escolha Impressão ou Pré-impressão.')
         credencial = self._nova_credencial(senha, perfil) if senha is not None else None
         if criar and credencial is None:
@@ -2458,7 +2521,7 @@ class GPrintAcessos:
                     or self._troca_pessoal(linha)
                     or not isinstance(sal, bytes) or not isinstance(segredo, bytes)
                     or (len(sal), len(segredo)) not in ((0, 0), (32, 32))):
-                raise ValueError(f'Credencial inválida no backup para {login}. Use um backup exportado pelo GPrint.')
+                raise ValueError(f'Credencial inválida no backup para {login}. Use um backup exportado pelo DPrint.')
             con.execute("""INSERT INTO acessos.contas (login,perfil,ativo,sal,segredo,nome,excluido,troca_pessoal)
                         VALUES (?,?,?,?,?,?,?,0) ON CONFLICT(login) DO UPDATE SET
                         perfil=excluded.perfil, ativo=excluded.ativo, sal=excluded.sal, segredo=excluded.segredo,
@@ -2498,18 +2561,36 @@ def gprint_proxima_saida(inicio, horario):
 
 
 def gprint_buscar_atualizacao(executavel):
-    """Considera somente versões publicadas no mesmo diretório do executável."""
+    """Compara a versão local pelo manifesto; usa listagem como fallback legado."""
     executavel = Path(executavel)
-    versao_atual = GPRINT_VERSAO_EXE.fullmatch(executavel.name)
+    versao_atual = DPRINT_VERSAO_EXE.fullmatch(executavel.name)
     if versao_atual is None:
         return None
-    versao = versao_atual.groups()
-    mais_novo = None
-    for arquivo in executavel.parent.iterdir():
-        candidato = GPRINT_VERSAO_EXE.fullmatch(arquivo.name)
-        if candidato and candidato.groups() > versao and arquivo.is_file():
-            mais_novo, versao = arquivo, candidato.groups()
-    return mais_novo
+    pasta_publicacao = Path(DPRINT_PUBLICACAO)
+    try:
+        nome_publicado = (pasta_publicacao / 'DPrint_atual.txt').read_text(encoding='utf-8-sig').strip()
+    except OSError:
+        nome_publicado = ''
+    if Path(nome_publicado).name == nome_publicado:
+        arquivo_novo = pasta_publicacao / nome_publicado
+        candidato = DPRINT_VERSAO_EXE.fullmatch(arquivo_novo.name)
+        try:
+            if candidato and arquivo_novo.is_file():
+                return arquivo_novo if candidato.groups() > versao_atual.groups() else None
+        except OSError:
+            return None
+    try:
+        versoes_remotas = []
+        for arquivo in pasta_publicacao.glob('DPrint_*.exe'):
+            candidato = DPRINT_VERSAO_EXE.fullmatch(arquivo.name)
+            if candidato and arquivo.is_file():
+                versoes_remotas.append((candidato.groups(), arquivo))
+    except OSError:
+        return None
+    if not versoes_remotas:
+        return None
+    versao_nova, arquivo_novo = max(versoes_remotas, key=lambda item: item[0])
+    return arquivo_novo if versao_nova > versao_atual.groups() else None
 
 
 def gprint_minimo_senha(perfil):
@@ -2529,7 +2610,7 @@ def gprint_solicitar_nova_senha(parent, titulo, perfil='impressao'):
     return senha
 
 
-class GPrintCadastroContasTab(ttk.Frame):
+class DPrintCadastroContasTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=14)
         self.app = app
@@ -2551,12 +2632,12 @@ class GPrintCadastroContasTab(ttk.Frame):
         formulario = ttk.Frame(self)
         formulario.grid(row=1, column=0, sticky='ew', pady=(12, 6))
         self.login = tk.StringVar()
-        self.perfil = tk.StringVar(value=GPRINT_PERFIS['impressao'])
+        self.perfil = tk.StringVar(value=DPRINT_PERFIS['impressao'])
         self.ativo = tk.BooleanVar(value=True)
         ttk.Label(formulario, text='Login').pack(side='left')
         ttk.Entry(formulario, textvariable=self.login, width=19).pack(side='left', padx=(6, 12))
         ttk.Combobox(formulario, textvariable=self.perfil, state='readonly', width=19,
-                     values=list(GPRINT_PERFIS.values())).pack(side='left')
+                     values=list(DPRINT_PERFIS.values())).pack(side='left')
         ttk.Checkbutton(formulario, text='Ativo', variable=self.ativo).pack(side='left', padx=12)
         ttk.Button(formulario, text='Excluir conta', command=self._excluir, bootstyle='danger-outline'
                    ).pack(side='right')
@@ -2583,7 +2664,7 @@ class GPrintCadastroContasTab(ttk.Frame):
         try:
             contas, horario = self.app.acessos.listar(self.app.conta)
         except (OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Acessos', str(erro), parent=self)
+            messagebox.showerror('DPrint - Acessos', str(erro), parent=self)
             return
         self.contas = {linha['login']: linha for linha in contas}
         self.tabela.delete(*self.tabela.get_children())
@@ -2592,7 +2673,7 @@ class GPrintCadastroContasTab(ttk.Frame):
                         'Ativo' if linha['tem_senha'] else 'Senha pendente')
             self.tabela.insert('', 'end', iid=linha['login'],
                                values=(linha['nome'] or linha['login'], linha['login'],
-                                       GPRINT_PERFIS[linha['perfil']], situacao,
+                                       DPRINT_PERFIS[linha['perfil']], situacao,
                                        'Disponível' if linha['perfil'] == 'admin' else
                                        'Pasta criada' if linha['troca_pessoal'] else 'A habilitar'))
         self.horario.set(horario)
@@ -2602,7 +2683,7 @@ class GPrintCadastroContasTab(ttk.Frame):
         if selecao:
             linha = self.contas[selecao[0]]
             self.login.set(linha['login'])
-            self.perfil.set(GPRINT_PERFIS[linha['perfil']])
+            self.perfil.set(DPRINT_PERFIS[linha['perfil']])
             self.ativo.set(bool(linha['ativo']))
 
     def _excluir(self):
@@ -2610,11 +2691,11 @@ class GPrintCadastroContasTab(ttk.Frame):
             return
         selecao = self.tabela.selection()
         if not selecao or selecao[0] == self.app.conta.login:
-            messagebox.showinfo('GPrint - Excluir conta', 'Selecione uma conta de operador.', parent=self)
+            messagebox.showinfo('DPrint - Excluir conta', 'Selecione uma conta de operador.', parent=self)
             return
         login = selecao[0]
         nome = self.contas[login]['nome'] or login
-        if not messagebox.askyesno('GPrint - Excluir conta',
+        if not messagebox.askyesno('DPrint - Excluir conta',
                 f'Excluir a conta de {nome} (@{login})?\n\n'
                 'O acesso será revogado e o login continuará associado ao histórico de produção.',
                 parent=self, default='no'):
@@ -2624,10 +2705,10 @@ class GPrintCadastroContasTab(ttk.Frame):
         try:
             self.app.acessos.excluir(self.app.conta, login)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Excluir conta', str(erro), parent=self)
+            messagebox.showerror('DPrint - Excluir conta', str(erro), parent=self)
             return
         self.login.set('')
-        self.perfil.set(GPRINT_PERFIS['impressao'])
+        self.perfil.set(DPRINT_PERFIS['impressao'])
         self.ativo.set(True)
         self.atualizar()
 
@@ -2636,15 +2717,15 @@ class GPrintCadastroContasTab(ttk.Frame):
             return
         selecao = self.tabela.selection()
         if not selecao or selecao[0] == self.app.conta.login:
-            messagebox.showinfo('GPrint - Troca de senha', 'Selecione um operador na lista.', parent=self)
+            messagebox.showinfo('DPrint - Troca de senha', 'Selecione um operador na lista.', parent=self)
             return
         try:
             pasta = self.app.acessos.preparar_troca_senha(self.app.conta, selecao[0])
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Troca de senha', str(erro), parent=self)
+            messagebox.showerror('DPrint - Troca de senha', str(erro), parent=self)
             return
         self.atualizar()
-        messagebox.showinfo('GPrint - Troca de senha',
+        messagebox.showinfo('DPrint - Troca de senha',
             'Dê permissão de modificação nesta pasta somente à conta Windows do operador e ao administrador:\n\n'
             f'{pasta}', parent=self)
 
@@ -2654,7 +2735,7 @@ class GPrintCadastroContasTab(ttk.Frame):
         try:
             if criar:
                 login, ativo = self.login.get(), self.ativo.get()
-                perfil = next((k for k, v in GPRINT_PERFIS.items() if v == self.perfil.get()), '')
+                perfil = next((k for k, v in DPRINT_PERFIS.items() if v == self.perfil.get()), '')
             else:
                 selecao = self.tabela.selection()
                 if not selecao or selecao[0] == self.app.conta.login:
@@ -2663,21 +2744,21 @@ class GPrintCadastroContasTab(ttk.Frame):
                 if redefinir:
                     perfil, ativo = self.contas[login]['perfil'], self.contas[login]['ativo']
                 else:
-                    perfil = next((k for k, v in GPRINT_PERFIS.items() if v == self.perfil.get()), '')
+                    perfil = next((k for k, v in DPRINT_PERFIS.items() if v == self.perfil.get()), '')
                     ativo = self.ativo.get()
             senha = None
             if criar or redefinir:
-                senha = gprint_solicitar_nova_senha(self, f'GPrint - Senha de {login}', perfil=perfil)
+                senha = gprint_solicitar_nova_senha(self, f'DPrint - Senha de {login}', perfil=perfil)
                 if senha is None or not self.app.permitir_trabalho():
                     return
             self.app.acessos.salvar(self.app.conta, login, perfil, ativo, senha, criar=criar)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Acessos', str(erro), parent=self)
+            messagebox.showerror('DPrint - Acessos', str(erro), parent=self)
             return
         self.atualizar()
 
         if redefinir:
-            messagebox.showinfo('GPrint - Acessos', f'Senha de {login} redefinida.', parent=self)
+            messagebox.showinfo('DPrint - Acessos', f'Senha de {login} redefinida.', parent=self)
 
     def _salvar_horario(self):
         if not self.app.permitir_trabalho():
@@ -2686,26 +2767,26 @@ class GPrintCadastroContasTab(ttk.Frame):
             hora = self.horario.get().strip()
             self.app.acessos.salvar_horario(self.app.conta, hora)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Sessão', str(erro), parent=self)
+            messagebox.showerror('DPrint - Sessão', str(erro), parent=self)
             return
         self.app.atualizar_horario_saida(hora)
-        messagebox.showinfo('GPrint - Sessão', 'Horário salvo para as estações.', parent=self)
+        messagebox.showinfo('DPrint - Sessão', 'Horário salvo para as estações.', parent=self)
 
 
 def gprint_configurar_admin(root, acessos):
-    login = simpledialog.askstring('GPrint - Administrador inicial', 'Seu login', parent=root)
+    login = simpledialog.askstring('DPrint - Administrador inicial', 'Seu login', parent=root)
     if not login:
         return
     try:
-        senha = gprint_solicitar_nova_senha(root, 'GPrint - Administrador inicial', perfil='admin')
+        senha = gprint_solicitar_nova_senha(root, 'DPrint - Administrador inicial', perfil='admin')
         if senha is None:
             return
         acessos.criar_primeiro_admin(login, senha)
     except (ValueError, OSError, sqlite3.Error) as erro:
-        messagebox.showerror('GPrint - Administrador inicial', str(erro), parent=root)
+        messagebox.showerror('DPrint - Administrador inicial', str(erro), parent=root)
         return
-    messagebox.showinfo('GPrint - Administrador inicial',
-                        'Conta criada. Abra o GPrint normalmente para entrar.', parent=root)
+    messagebox.showinfo('DPrint - Administrador inicial',
+                        'Conta criada. Abra o DPrint normalmente para entrar.', parent=root)
 
 
 def gprint_chave_nome_login(nome):
@@ -2733,7 +2814,7 @@ def gprint_buscar_login(usuarios, prefixo):
 
 
 def gprint_mostrar_login(root, acessos, estilo):
-    root.title('GPrint')
+    root.title('DPrint')
     largura, altura = 440, 300
     x = max(0, (root.winfo_screenwidth() - largura) // 2)
     y = max(0, (root.winfo_screenheight() - altura) // 2)
@@ -2743,7 +2824,7 @@ def gprint_mostrar_login(root, acessos, estilo):
     painel.pack(fill='both', expand=True)
     painel.columnconfigure(0, weight=1)
     login, senha, estado = tk.StringVar(), tk.StringVar(), tk.StringVar()
-    ttk.Label(painel, text='Entrar no GPrint', font=('Segoe UI', 17, 'bold')).grid(sticky='w')
+    ttk.Label(painel, text='Entrar no DPrint', font=('Segoe UI', 17, 'bold')).grid(sticky='w')
     ttk.Label(painel, text='Usuário').grid(sticky='w', pady=(12, 0))
     linha_usuario = ttk.Frame(painel)
     linha_usuario.grid(sticky='ew')
@@ -2797,7 +2878,7 @@ def gprint_mostrar_login(root, acessos, estilo):
         root.resizable(True, True)
         conta, horario, preferencias = dados
         CONFIG.update({chave: valor for chave, valor in DEFAULT_CONFIG.items()
-                       if chave not in GPRINT_CONFIG_ESTACAO})
+                       if chave not in DPRINT_CONFIG_ESTACAO})
         CONFIG.update(preferencias)
         estilo.theme_use(CONFIG['tema'])
         Application(root, conta, acessos, horario, estilo, nomes_usuarios)
@@ -2901,12 +2982,12 @@ class ConfigTab(ttk.Frame):
         abas.grid(row=0, column=0, sticky='nsew')
         secoes = {}
         for titulo, classe in (
-            ('Equipamentos e filas', GPrintCadastroEquipamentosTab),
-            ('Usuários e sessão', GPrintCadastroContasTab),
-            ('Limites do Miolo', GPrintMontagensTab),
-            ('Setores do Refazer', GPrintCadastroSetoresTab),
-            ('Pastas de clientes', GPrintCadastroPastasRefazerTab),
-            ('Banco de dados', GPrintBancoAdministrativoTab),
+            ('Equipamentos e filas', DPrintCadastroEquipamentosTab),
+            ('Usuários e sessão', DPrintCadastroContasTab),
+            ('Limites do Miolo', DPrintMontagensTab),
+            ('Setores do Refazer', DPrintCadastroSetoresTab),
+            ('Pastas de clientes', DPrintCadastroPastasRefazerTab),
+            ('Banco de dados', DPrintBancoAdministrativoTab),
         ):
             aba = ttk.Frame(abas)
             abas.add(aba, text=titulo)
@@ -2920,7 +3001,7 @@ class ConfigTab(ttk.Frame):
             if not aba.winfo_children():
                 widget = classe(aba, self.app)
                 widget.pack(fill='both', expand=True)
-                if not isinstance(widget, GPrintBancoAdministrativoTab):
+                if not isinstance(widget, DPrintBancoAdministrativoTab):
                     self._widgets_cadastros.append(widget)
                     widget.atualizar()
 
@@ -2941,7 +3022,7 @@ class ConfigTab(ttk.Frame):
             # Mantém os seletores válidos para as futuras trocas de tema.
             self._cadastro_widget.grid_remove()
 
-class GPrintPreferenciasTab(ttk.Frame):
+class DPrintPreferenciasTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
@@ -3183,22 +3264,22 @@ class GPrintPreferenciasTab(ttk.Frame):
             }
             self.app.acessos.salvar_preferencias(self.app.conta, valores)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Preferências', str(erro), parent=self)
+            messagebox.showerror('DPrint - Preferências', str(erro), parent=self)
             return
         CONFIG.update(valores)
-        messagebox.showinfo('GPrint - Preferências', 'Preferências salvas no seu perfil.', parent=self)
+        messagebox.showinfo('DPrint - Preferências', 'Preferências salvas no seu perfil.', parent=self)
 
     def restaurar_padroes(self):
         if not self.app.permitir_trabalho() or not messagebox.askyesno(
-            'GPrint - Preferências', 'Restaurar os padrões do seu perfil?', parent=self
+            'DPrint - Preferências', 'Restaurar os padrões do seu perfil?', parent=self
         ):
             return
         valores = {chave: valor for chave, valor in DEFAULT_CONFIG.items()
-                   if chave not in GPRINT_CONFIG_ESTACAO}
+                   if chave not in DPRINT_CONFIG_ESTACAO}
         try:
             self.app.acessos.salvar_preferencias(self.app.conta, valores)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Preferências', str(erro), parent=self)
+            messagebox.showerror('DPrint - Preferências', str(erro), parent=self)
             return
         CONFIG.update(valores)
         self.app.tema_atual.set(CONFIG['tema'])
@@ -3206,7 +3287,7 @@ class GPrintPreferenciasTab(ttk.Frame):
         self.carregar_configuracoes()
 
 
-class GPrintMontagensTab(ttk.Frame):
+class DPrintMontagensTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=18)
         self.app = app
@@ -3250,20 +3331,20 @@ class GPrintMontagensTab(ttk.Frame):
             if quantidade < 0:
                 raise ValueError
         except ValueError:
-            messagebox.showerror('GPrint - Envios', 'Informe um número inteiro a partir de 0.', parent=self)
+            messagebox.showerror('DPrint - Envios', 'Informe um número inteiro a partir de 0.', parent=self)
             return
         try:
             gprint_salvar_limite_envios(quantidade)
         except (OSError, ValueError) as erro:
-            messagebox.showerror('GPrint - Envios', str(erro), parent=self)
+            messagebox.showerror('DPrint - Envios', str(erro), parent=self)
             return
-        messagebox.showinfo('GPrint - Envios', 'Limite de envios salvo para esta estação.', parent=self)
+        messagebox.showinfo('DPrint - Envios', 'Limite de envios salvo para esta estação.', parent=self)
 
     def atualizar(self):
         try:
             contas, _ = self.app.acessos.listar(self.app.conta)
         except (OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Limites do Miolo', str(erro), parent=self)
+            messagebox.showerror('DPrint - Limites do Miolo', str(erro), parent=self)
             return
         self.logins = {f"{linha['nome']} ({linha['login']})" if linha['nome'] else linha['login']: linha['login']
                        for linha in contas}
@@ -3281,7 +3362,7 @@ class GPrintMontagensTab(ttk.Frame):
         except (ValueError, OSError, sqlite3.Error) as erro:
             self.max_txt.set('')
             self.montagens.set('')
-            messagebox.showerror('GPrint - Limites do Miolo', str(erro), parent=self)
+            messagebox.showerror('DPrint - Limites do Miolo', str(erro), parent=self)
             return
         self.max_txt.set(str(max_txt))
         self.montagens.set(str(montagens))
@@ -3297,9 +3378,9 @@ class GPrintMontagensTab(ttk.Frame):
                 raise ValueError('Preencha os dois limites com números inteiros.') from erro
             self.app.acessos.salvar_limites_miolo(self.app.conta, login, *limites)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Limites do Miolo', str(erro), parent=self)
+            messagebox.showerror('DPrint - Limites do Miolo', str(erro), parent=self)
             return
-        messagebox.showinfo('GPrint - Limites do Miolo', f'Limites salvos para {login}.', parent=self)
+        messagebox.showinfo('DPrint - Limites do Miolo', f'Limites salvos para {login}.', parent=self)
 
 
 def gprint_enviar_pdf_lpr(log, caminho_arquivo, ip, formato, job_name, copia_numero=1, total_copias=1):
@@ -3403,7 +3484,7 @@ def gprint_exportar_txt_pendentes(itens, subpasta, sessao, titulo, parent, emiti
     if falhas:
         emitir_log("Falha na exportação: " + "\n".join(falhas))
         if notificar:
-            messagebox.showerror("GPrint - Falha na exportação", "\n".join(falhas), parent=parent)
+            messagebox.showerror("DPrint - Falha na exportação", "\n".join(falhas), parent=parent)
 
 def gprint_montar_item_miolo(processo, pasta_temporaria, sangria_mm, comprimir):
     """Monta um PDF em pasta exclusiva, sem acessar Tkinter ou a impressora."""
@@ -3467,7 +3548,7 @@ class MioloTab(ttk.Frame):
         self.status_var = tk.StringVar(value="✅ Pronto para processar")
         
         # Caminho do banco SQLite
-        self.log_db_path = GPRINT_BANCO_HISTORICO
+        self.log_db_path = DPRINT_BANCO_HISTORICO
         self.log_db_local_path = os.path.join(os.path.expanduser("~"), "Desktop", "impressoes_fallback.db")
         
         self.setup_ui()
@@ -3673,7 +3754,7 @@ class MioloTab(ttk.Frame):
 
         self.progress_label = ttk.Label(progress_frame, text="0/0")
         self.progress_label.grid(row=0, column=2, padx=5, pady=5, sticky='e')
-        self.indicadores_miolo = GPrintIndicadoresAndamento(progress_frame)
+        self.indicadores_miolo = DPrintIndicadoresAndamento(progress_frame)
 
         # ================= STATUS =================
         status_frame = ttk.Frame(main_frame)
@@ -3744,7 +3825,7 @@ class MioloTab(ttk.Frame):
             return
         equipamento = getattr(self, 'equipamentos_disponiveis', {}).get(self.impressora_var.get())
         if not equipamento:
-            messagebox.showwarning('GPrint - Miolo', 'Selecione um equipamento de Miolo cadastrado em Configuracoes > Equipamentos.')
+            messagebox.showwarning('DPrint - Miolo', 'Selecione um equipamento de Miolo cadastrado em Configuracoes > Equipamentos.')
             return
         if not self.processos:
             messagebox.showwarning("Aviso", "Carregue um arquivo TXT primeiro.")
@@ -3807,7 +3888,7 @@ class MioloTab(ttk.Frame):
             f"Início: {d['inicio']:%d/%m/%Y %H:%M:%S}",
             f"Término: {d['fim']:%d/%m/%Y %H:%M:%S}",
             f"Tempo total: {horas:02d}:{minutos:02d}:{segundos:02d}",
-            f"Usuário GPrint: {d['usuario']}",
+            f"Usuário DPrint: {d['usuario']}",
             f"Equipamento: {d['maquina']} | IP: {d['ip']}",
             f"Modo: {'Envio automático' if d['automatico'] else 'Salvar cópias, sem envio'}",
             f"Apenas uma cópia: {'Sim' if d['uma_copia'] else 'Não'} | Sangria: {d['sangria']:g} mm",
@@ -4263,7 +4344,7 @@ class MioloTab(ttk.Frame):
         if erro is not None:
             self.status_var.set("Falha no processamento do miolo")
             if self.app.permitir_trabalho():
-                messagebox.showerror("GPrint - Miolo", erro, parent=self)
+                messagebox.showerror("DPrint - Miolo", erro, parent=self)
             return
 
         resumo, situacao = self._gerar_resumo_final_miolo(dados)
@@ -4280,7 +4361,7 @@ class MioloTab(ttk.Frame):
             self.processos = pendentes
             self._atualizar_lista_miolo()
             if not self.app.permitir_trabalho() or messagebox.askyesno(
-                "GPrint - Miolo cancelado",
+                "DPrint - Miolo cancelado",
                 f"Restam {len(pendentes)} linha(s) na fila. Deseja exportar os TXTs para a pasta cancelados?",
                 parent=self,
             ):
@@ -4288,7 +4369,7 @@ class MioloTab(ttk.Frame):
 
         exibir = messagebox.showwarning if dados['cancelado'] or dados['falhas'] else messagebox.showinfo
         if self.app.permitir_trabalho():
-            exibir(f'GPrint - Miolo: {situacao}', resumo, parent=self)
+            exibir(f'DPrint - Miolo: {situacao}', resumo, parent=self)
 
         itens_lpr = dados['pendencias_lpr']
         if itens_lpr:
@@ -4301,7 +4382,7 @@ class MioloTab(ttk.Frame):
                 + (f"Detalhes: {relatorio}" if gravado else "Falha ao salvar os detalhes. Consulte o log.")
             )
             if reenviaveis and self.app.permitir_trabalho() and messagebox.askyesno(
-                "GPrint - Reenviar miolos?", mensagem + "\n\nDeseja reenviar agora os envios com erro?",
+                "DPrint - Reenviar miolos?", mensagem + "\n\nDeseja reenviar agora os envios com erro?",
                 parent=self,
             ) and self.app.permitir_trabalho():
                 self.cancelamento.clear()
@@ -4366,7 +4447,7 @@ class MioloTab(ttk.Frame):
         self.status_var.set(f"Reenvio LPR: {aceitos} aceito(s) | {restantes} pendente(s)")
         self._exportar_pendencias_lpr(itens, sessao)
         if self.app.permitir_trabalho():
-            messagebox.showinfo("GPrint - Reenvio concluído", self.status_var.get(), parent=self)
+            messagebox.showinfo("DPrint - Reenvio concluído", self.status_var.get(), parent=self)
 
     def _exportar_pendencias_lpr(self, itens, sessao):
         por_destino = {'reenvio_lpr': {}, 'conferir_lpr': {}}
@@ -5464,7 +5545,7 @@ def dois_na_folha(input_path, output_path, output_width, output_height,
     out.close()
     return True
 # Caminho do Ghostscript
-GS_PATH = r"C:\Ghostscript\gswin64c.exe"
+GS_PATH = DPRINT_GHOSTSCRIPT or r"C:\Ghostscript\gswin64c.exe"
 def comprimir_pdf(entrada, saida):
     """Comprime um PDF usando Ghostscript."""
     if not os.path.exists(GS_PATH):
@@ -5921,8 +6002,8 @@ def gprint_reservar_destino_capa(pasta_destino, identific, fila, quantidade):
 def gprint_aplicar_icone(root):
     pasta_recursos = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
     caminhos = (
-        os.path.join(pasta_recursos, 'GPrint.ico'),
-        r"Q:\___LISTA DE PRIORIDADES\GUILHERME\GPrint.ico",
+        os.path.join(pasta_recursos, 'DPrint.ico'),
+        r"Q:\___LISTA DE PRIORIDADES\GUILHERME\DPrint.ico",
     )
     for caminho in caminhos:
         try:
@@ -5930,8 +6011,8 @@ def gprint_aplicar_icone(root):
                 root.iconbitmap(default=caminho)
                 return
         except (OSError, tk.TclError) as erro:
-            logging.warning("Falha ao carregar o ícone do GPrint: %s", erro)
-    logging.warning("GPrint.ico indisponível para a janela do GPrint.")
+            logging.warning("Falha ao carregar o ícone do DPrint: %s", erro)
+    logging.warning("DPrint.ico indisponível para a janela do DPrint.")
 
 
 class Application:
@@ -5944,6 +6025,7 @@ class Application:
         self.atualizar_horario_saida(horario)
         self.mensagem_sessao = tk.StringVar()
         self.saida_pendente = None
+        self.versao_pendente = None
         self._consulta_sessao = False
         self._respostas_sessao = queue.SimpleQueue()
         self.proxima_consulta_sessao = time.monotonic()
@@ -5952,13 +6034,13 @@ class Application:
         self.imprimir_automaticamente = tk.BooleanVar(value=True)
         self.tema_atual = tk.StringVar(value=CONFIG.get('tema', 'darkly'))
         self.style = estilo
-        self.repositorio_equipamentos = GPrintEquipamentosRepository()
+        self.repositorio_equipamentos = DPrintEquipamentosRepository()
         self.equipamentos_cache = []
         self._consulta_equipamentos = False
         self._consulta_equipamentos_em = time.monotonic()
         self._recarregar_equipamentos = False
         self._resultado_equipamentos = queue.SimpleQueue()
-        self.logo_path = r"Q:\___LISTA DE PRIORIDADES\GUILHERME\GPrint.png"
+        self.logo_path = r"Q:\___LISTA DE PRIORIDADES\GUILHERME\DPrint.png"
         
         # Controle de progresso
         self.processamento_em_andamento = False
@@ -5969,7 +6051,7 @@ class Application:
         self.log_queue = queue.Queue()
         
         # Caminhos do banco SQLite (mesmo usado pelo Miolo)
-        self.log_db_path = GPRINT_BANCO_HISTORICO
+        self.log_db_path = DPRINT_BANCO_HISTORICO
         self.log_db_local_path = os.path.join(os.path.expanduser("~"), "Desktop", "impressoes_fallback.db")
 
         self.setup_ui()
@@ -6015,8 +6097,8 @@ class Application:
             return
         mensagem = 'Deseja realmente sair da sua conta?'
         if self._trabalho_ativo():
-            mensagem += '\n\nO GPrint vai aguardar a conclusão dos trabalhos em andamento.'
-        if messagebox.askyesno('GPrint - Sair', mensagem, default=messagebox.NO, parent=self.root):
+            mensagem += '\n\nO DPrint vai aguardar a conclusão dos trabalhos em andamento.'
+        if messagebox.askyesno('DPrint - Sair', mensagem, default=messagebox.NO, parent=self.root):
             self.solicitar_saida()
 
     def solicitar_saida(self, acao='login', motivo='Saída solicitada.'):
@@ -6070,7 +6152,11 @@ class Application:
                 elif horario is not None:
                     self.atualizar_horario_saida(horario)
             if versao is not None and self.saida_pendente != 'fechar':
-                self.solicitar_saida('fechar', 'Nova versão disponível. Reabra pelo atalho após o fechamento.')
+                self.versao_pendente = Path(versao)
+                self.solicitar_saida(
+                    'fechar',
+                    'Nova versão disponível. O DPrint abrirá a atualização após concluir os trabalhos.'
+                )
                 # Deixa o aviso visível mesmo quando a estação já está ociosa.
                 self.proxima_tentativa_saida = time.monotonic() + 5
 
@@ -6081,20 +6167,34 @@ class Application:
                 if self._encerrar_sessao():
                     return
         elif agora >= self.proxima_consulta_sessao and not self._consulta_sessao:
-            self.proxima_consulta_sessao = agora + GPRINT_INTERVALO_SESSAO
+            self.proxima_consulta_sessao = agora + DPRINT_INTERVALO_SESSAO
             self._verificar_sessao_e_versao()
         self.root.after(1000, self._monitorar_sessao)
 
     def _encerrar_sessao(self):
+        caminho = None
         if self.saida_pendente == 'login':
             caminho = Path(sys.executable) if getattr(sys, 'frozen', False) else Path(__file__).absolute()
+        elif self.saida_pendente == 'fechar' and self.versao_pendente is not None:
+            pasta_instalacao = Path(sys.executable).resolve().parent
+            lancador = pasta_instalacao / 'Abrir_DPrint.exe'
+            caminho = lancador if lancador.is_file() else self.versao_pendente
+            if not caminho.is_file():
+                self.versao_pendente = gprint_buscar_atualizacao(sys.executable)
+                caminho = lancador if lancador.is_file() else self.versao_pendente
+            if caminho is None or not caminho.is_file():
+                self.mensagem_sessao.set('A atualização não está acessível. Tentarei novamente em 30 segundos.')
+                self.proxima_tentativa_saida = time.monotonic() + 30
+                return False
+
+        if caminho is not None:
             comando = [str(caminho)] if getattr(sys, 'frozen', False) else [sys.executable, str(caminho)]
             try:
                 subprocess.Popen(comando, cwd=caminho.parent,
                                  env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
             except OSError as erro:
-                logging.warning('Não foi possível reabrir o GPrint: %s', erro)
-                self.mensagem_sessao.set('Não foi possível reabrir o GPrint. Nova tentativa em 30 segundos.')
+                logging.warning('Não foi possível abrir novamente o DPrint: %s', erro)
+                self.mensagem_sessao.set('Não foi possível abrir o DPrint. Nova tentativa em 30 segundos.')
                 self.proxima_tentativa_saida = time.monotonic() + 30
                 return False
         self.root.destroy()
@@ -6103,41 +6203,41 @@ class Application:
     def alterar_minha_senha(self):
         if not self.permitir_trabalho():
             return
-        atual = simpledialog.askstring('GPrint - Alterar senha', 'Senha atual', show='*', parent=self.root)
+        atual = simpledialog.askstring('DPrint - Alterar senha', 'Senha atual', show='*', parent=self.root)
         if atual is None:
             return
         try:
-            nova = gprint_solicitar_nova_senha(self.root, 'GPrint - Alterar senha', perfil=self.conta.perfil)
+            nova = gprint_solicitar_nova_senha(self.root, 'DPrint - Alterar senha', perfil=self.conta.perfil)
             if nova is None or not self.permitir_trabalho():
                 return
             self.conta = self.acessos.alterar_senha(self.conta, atual, nova)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Alterar senha', str(erro), parent=self.root)
+            messagebox.showerror('DPrint - Alterar senha', str(erro), parent=self.root)
             return
-        messagebox.showinfo('GPrint - Alterar senha', 'Senha alterada.', parent=self.root)
+        messagebox.showinfo('DPrint - Alterar senha', 'Senha alterada.', parent=self.root)
 
     def alterar_meu_nome(self):
         if not self.permitir_trabalho():
             return
-        nome = simpledialog.askstring('GPrint - Alterar nome', 'Nome de exibição',
+        nome = simpledialog.askstring('DPrint - Alterar nome', 'Nome de exibição',
                                      initialvalue=self.conta.nome or self.conta.login, parent=self.root)
         if nome is None:
             return
-        senha = simpledialog.askstring('GPrint - Alterar nome', 'Confirme sua senha atual',
+        senha = simpledialog.askstring('DPrint - Alterar nome', 'Confirme sua senha atual',
                                       show='*', parent=self.root)
         if senha is None or not self.permitir_trabalho():
             return
         try:
             self.conta = self.acessos.alterar_nome(self.conta, senha, nome)
         except (ValueError, OSError, sqlite3.Error) as erro:
-            messagebox.showerror('GPrint - Alterar nome', str(erro), parent=self.root)
+            messagebox.showerror('DPrint - Alterar nome', str(erro), parent=self.root)
             return
         self.menu_superior.entryconfigure(self.indice_perfil_menu, label=self.texto_perfil_menu())
         self.aba_perfil.atualizar_conta_propria()
         self.aba_refazer.operador_texto.set(self.conta.nome)
         self.nomes_usuarios[self.conta.login] = self.conta.nome
         self.aba_historico.atualizar_usuarios()
-        messagebox.showinfo('GPrint - Alterar nome', 'Nome atualizado.', parent=self.root)
+        messagebox.showinfo('DPrint - Alterar nome', 'Nome atualizado.', parent=self.root)
 
     # ==================== MÉTODOS DE LOG NO SQLITE ====================
     def _adquirir_trava(self, lock_file, timeout):
@@ -6165,7 +6265,7 @@ class Application:
 
     # ==================== INTERFACE GRÁFICA ====================
     def setup_ui(self):
-        self.root.title(f"GPrint V{GPRINT_VERSAO}")
+        self.root.title(f"DPrint V{DPRINT_VERSAO}")
         self.root.geometry("900x700")
         self.root.minsize(800, 600)
         self.root.state('zoomed')
@@ -6212,8 +6312,8 @@ class Application:
             vinculo_montador = self.aba_preimpressao.bind('<Map>', abrir_montador, add='+')
 
         if self.conta.admin:
-            self.notebook.add(GPrintMetricasTab(self.notebook, self), text="Métricas")
-        self.aba_perfil = GPrintPerfilTab(self.notebook, self)
+            self.notebook.add(DPrintMetricasTab(self.notebook, self), text="Métricas")
+        self.aba_perfil = DPrintPerfilTab(self.notebook, self)
         self.notebook.add(self.aba_perfil, text="Perfil")
         self.aba_config = None
         if self.conta.admin:
@@ -6230,7 +6330,7 @@ class Application:
         self.aba_refazer.atualizar_setores_refazer()
         if not equipamentos and self.conta.admin:
             self.notebook.select(self.aba_config)
-            messagebox.showinfo('Configuracao inicial do GPrint',
+            messagebox.showinfo('Configuracao inicial do DPrint',
                 'Nenhum equipamento ativo foi encontrado.\n\n'
                 'Cadastre as impressoras e suas filas na aba Administração central.\n'
                 'O cadastro sera compartilhado pelas estacoes.', parent=self.root)
@@ -6284,7 +6384,7 @@ class Application:
         try:
             if equipamentos is None:
                 if inicial:
-                    messagebox.showwarning('GPrint - Equipamentos', 'Cadastro central indisponível.', parent=self.root)
+                    messagebox.showwarning('DPrint - Equipamentos', 'Cadastro central indisponível.', parent=self.root)
             elif inicial:
                 self._cadastro_carregado(equipamentos)
             elif equipamentos != self.equipamentos_cache or not hasattr(self, 'equipamentos_capa'):
@@ -6398,7 +6498,7 @@ class Application:
         self.progress_percent_label = ttk.Label(
             progress_frame, text="0%", font=('Helvetica', 9, 'bold'))
         self.progress_percent_label.grid(row=0, column=2, padx=5, pady=5, sticky='e')
-        self.indicadores_capa = GPrintIndicadoresAndamento(progress_frame)
+        self.indicadores_capa = DPrintIndicadoresAndamento(progress_frame)
         
         # ================= STATUS E AÇÃO =================
         status_frame = ttk.Frame(main_frame)
@@ -6464,7 +6564,7 @@ class Application:
             return
         equipamento = self.equipamentos_capa.get(self.equipamento_capa_var.get())
         if not equipamento:
-            messagebox.showwarning('GPrint - Capa', 'Selecione um equipamento de Capa cadastrado em Configuracoes > Equipamentos.')
+            messagebox.showwarning('DPrint - Capa', 'Selecione um equipamento de Capa cadastrado em Configuracoes > Equipamentos.')
             return
         self.maquina_capa_execucao = gprint_nome_maquina(equipamento)
         self.ip_capa_execucao = equipamento['ip']
@@ -6551,7 +6651,7 @@ class Application:
                         origem = os.path.join(linha['CAMINHO'], linha['ARQUIVO'])
                         if not origem.lower().endswith('.pdf') or linha['QTD'] < 1:
                             raise ValueError("A linha precisa indicar um PDF e pelo menos uma capa.")
-                        with _GPRINT_PDF_LOCAL, fitz.open(origem) as pdf:
+                        with _DPRINT_PDF_LOCAL, fitz.open(origem) as pdf:
                             frente_verso = pdf.page_count > 1
                         fila = linha['FILACOLOR']
                         formato = fila[:-3] if fila.upper().endswith('_FV') else fila
@@ -6664,7 +6764,7 @@ class Application:
     def _finalizar_lote_capa(self, sessao, montados, enviados, restantes, falhas_preparo, falhas_txt, falhas_envio):
         cancelado = self.cancelamento_capa.is_set()
         if restantes and (not cancelado or not self.permitir_trabalho() or messagebox.askyesno(
-            "GPrint - Capa cancelada",
+            "DPrint - Capa cancelada",
             f"Restam {len(restantes)} linha(s) sem PDF final. Exportar os TXTs em cancelados?",
             parent=self.root,
         )):
@@ -6685,12 +6785,12 @@ class Application:
             for erro in falhas_txt:
                 self._log_lpr_capa(erro, "ERRO")
             if self.permitir_trabalho():
-                messagebox.showwarning("GPrint - Capa", "\n".join(falhas_txt), parent=self.root)
+                messagebox.showwarning("DPrint - Capa", "\n".join(falhas_txt), parent=self.root)
 
         self._relatorio_envio_capa(falhas_envio, sessao, "Envio original")
         reenviaveis = sum(item['situacao'] == 'reenviar' for item in falhas_envio)
         if reenviaveis and not cancelado and self.permitir_trabalho() and messagebox.askyesno(
-            "GPrint - Reenviar capas?",
+            "DPrint - Reenviar capas?",
             f"Reenviar agora {reenviaveis} PDF(s) agrupado(s) já montado(s), na fila original?",
             parent=self.root,
         ) and self.permitir_trabalho():
@@ -6743,7 +6843,7 @@ class Application:
         exibir = messagebox.showwarning if tem_falhas or cancelado else messagebox.showinfo
         try:
             if self.permitir_trabalho():
-                exibir("GPrint - Capa", aviso, parent=self.root)
+                exibir("DPrint - Capa", aviso, parent=self.root)
             else:
                 self._log_lpr_capa(aviso, "ERRO" if tem_falhas else "INFO")
         finally:
@@ -6762,7 +6862,7 @@ class Application:
                                           for linha, erro in falhas if linha['TXT_ORIGEM'] == origem)
                 except OSError as erro:
                     self._log_lpr_capa(f"Falha ao registrar erros de preparo: {erro}", "ERRO")
-        gprint_exportar_txt_pendentes(itens, subpasta, sessao, f"GPrint - {subpasta}", self.root,
+        gprint_exportar_txt_pendentes(itens, subpasta, sessao, f"DPrint - {subpasta}", self.root,
                                      self.adicionar_log, notificar=self.permitir_trabalho())
 
     def setup_drag_and_drop(self):
@@ -6789,7 +6889,7 @@ class Application:
         nome = self.conta.nome or self.conta.login
         if len(nome) > 32:
             nome = nome[:31].rstrip() + '…'
-        return f'{nome} · {GPRINT_PERFIS[self.conta.perfil]}'
+        return f'{nome} · {DPRINT_PERFIS[self.conta.perfil]}'
 
     def criar_menu_superior(self):
         self.menu_superior = menubar = tk.Menu(self.root)
@@ -6851,7 +6951,7 @@ class Application:
             self.acessos.salvar_preferencias(self.conta, {'tema': tema})
         except (ValueError, OSError, sqlite3.Error) as erro:
             self.tema_atual.set(CONFIG['tema'])
-            messagebox.showerror('GPrint - Tema', str(erro), parent=self.root)
+            messagebox.showerror('DPrint - Tema', str(erro), parent=self.root)
             return
         self.style.theme_use(tema)
         CONFIG['tema'] = tema
@@ -6867,7 +6967,7 @@ class Application:
         from PIL import Image, ImageTk
 
         about_window = tk.Toplevel(self.root)
-        about_window.title("Sobre o GPrint")
+        about_window.title("Sobre o DPrint")
         largura, altura = 460, 540
         about_window.geometry(f"{largura}x{altura}")
         about_window.resizable(False, False)
@@ -6883,12 +6983,12 @@ class Application:
 
         tk.Frame(main, bg="#e11d2e", height=4).pack(fill="x", pady=(0, 18))
 
-        # Tenta o logo configurado no GPrint e depois os recursos locais do EXE/script.
+        # Tenta o logo configurado no DPrint e depois os recursos locais do EXE/script.
         pasta_recursos = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
         caminhos_logo = (
             getattr(self, "logo_path", ""),
-            os.path.join(pasta_recursos, "GPrint.png"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "GPrint.png"),
+            os.path.join(pasta_recursos, "DPrint.png"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "DPrint.png"),
         )
         logo = None
         for caminho in caminhos_logo:
@@ -6912,12 +7012,12 @@ class Application:
                              bg="#101a2d", fg="#f8fafc", width=3, height=2)
             marca.pack(pady=(0, 8))
 
-        tk.Label(main, text="GPrint", font=("Segoe UI", 25, "bold"),
+        tk.Label(main, text="DPrint", font=("Segoe UI", 25, "bold"),
                  bg="#101a2d", fg="#f8fafc").pack(pady=(0, 2))
         tk.Label(main, text="Montagem e fluxo de produção gráfica",
                  font=("Segoe UI", 10), bg="#101a2d", fg="#8ebcff").pack()
 
-        versao_badge = tk.Label(main, text=f"VERSÃO {GPRINT_VERSAO}", font=("Segoe UI", 9, "bold"),
+        versao_badge = tk.Label(main, text=f"VERSÃO {DPRINT_VERSAO}", font=("Segoe UI", 9, "bold"),
                                 bg="#1d4ed8", fg="#ffffff", padx=13, pady=6)
         versao_badge.pack(pady=(14, 18))
 
@@ -6961,7 +7061,7 @@ def gprint_validar_preferencias(valores):
         raise ValueError('Preferências inválidas.')
     resultado = {}
     for chave, valor in valores.items():
-        if chave not in DEFAULT_CONFIG or chave in GPRINT_CONFIG_ESTACAO:
+        if chave not in DEFAULT_CONFIG or chave in DPRINT_CONFIG_ESTACAO:
             continue
         if chave in ('cor_fosco', 'cor_brilho'):
             valido = (isinstance(valor, (list, tuple)) and len(valor) == 3
@@ -7014,9 +7114,9 @@ def gprint_salvar_limite_envios(quantidade):
         if temporario is not None:
             with suppress(FileNotFoundError):
                 os.unlink(temporario)
-    with _GPRINT_LPR_CONDICAO:
+    with _DPRINT_LPR_CONDICAO:
         CONFIG['envios_lpr_simultaneos'] = quantidade
-        _GPRINT_LPR_CONDICAO.notify_all()
+        _DPRINT_LPR_CONDICAO.notify_all()
 
 
 def verificar_data_limite():
@@ -7621,11 +7721,11 @@ class HotfolderTab(ttk.Frame):
         machine=self.machine_var.get()
         maquina=getattr(self,'equipamentos_disponiveis',{}).get(machine)
         if not maquina:
-            messagebox.showwarning('GPrint','Selecione um equipamento cadastrado.')
+            messagebox.showwarning('DPrint','Selecione um equipamento cadastrado.')
             return
         fila=self.format_cb.get()
         if fila not in getattr(self,'filas_disponiveis',{}):
-            messagebox.showwarning('GPrint','Selecione uma fila cadastrada para este equipamento.')
+            messagebox.showwarning('DPrint','Selecione uma fila cadastrada para este equipamento.')
             return
         if not self.file_paths:
             messagebox.showwarning('Aviso','Nenhum arquivo para enviar.')
@@ -7767,7 +7867,7 @@ def gprint_validar_destino_refazer(equipamentos, filas_por_equipamento, nome_maq
     return {'maquina': maquina.copy(), 'fila': str(nome_fila).strip()}
 
 
-class GPrintJanelaResumoPerdas(tk.Toplevel):
+class DPrintJanelaResumoPerdas(tk.Toplevel):
     """Resumo restrito. Apenas SQL agregado; nada e carregado ao abrir."""
     PERIODOS = ('Ultimos 30 dias', 'Mes anterior', 'Ultimos 3 meses (90 dias)',
                 'Mes atual', 'Personalizado')
@@ -7777,7 +7877,7 @@ class GPrintJanelaResumoPerdas(tk.Toplevel):
         self.withdraw()
         self.repositorio = repositorio
         self.cadastro = cadastro
-        self.title('GPrint - Relatorio de perdas (acesso restrito)')
+        self.title('DPrint - Relatorio de perdas (acesso restrito)')
         self.geometry('940x590')
         self.minsize(760, 500)
         self.transient(parent.winfo_toplevel())
@@ -7883,7 +7983,7 @@ class GPrintJanelaResumoPerdas(tk.Toplevel):
             ):
                 try:
                     nomes.extend(r['nome'] for r in buscar(incluir_inativos=True))
-                except GPrintCadastroErro as exc:
+                except DPrintCadastroErro as exc:
                     logging.warning('Refazer: opções do cadastro indisponíveis: %s', exc)
             try:
                 self.after(0, self._aplicar_filtros, setores, operadores)
@@ -7917,7 +8017,7 @@ class GPrintJanelaResumoPerdas(tk.Toplevel):
             if fim > date.today():
                 raise ValueError('O fim do periodo nao pode estar no futuro.')
         except ValueError as exc:
-            messagebox.showwarning('GPrint - Periodo invalido',
+            messagebox.showwarning('DPrint - Periodo invalido',
                 'Informe datas validas em DD/MM/AAAA.\n' + str(exc), parent=self)
             return
         self._buscando = True
@@ -7943,7 +8043,7 @@ class GPrintJanelaResumoPerdas(tk.Toplevel):
         self._buscando = False
         if erro is not None:
             self.status.set('Consulta nao concluida.')
-            messagebox.showwarning('GPrint - Relatorio de perdas',
+            messagebox.showwarning('DPrint - Relatorio de perdas',
                 'Nao foi possivel consultar o banco de retrabalhos. '
                 'Verifique a pasta producao e, se necessario, informe o Guilherme.',
                 parent=self)
@@ -8206,17 +8306,8 @@ def gprint_montagem_individual(aba_montagem, app):
 
 
     def localizar_ghostscript():
-        """Localiza Ghostscript no PATH ou em pastas comuns do Windows."""
-        for nome in ("gswin64c", "gswin32c", "gs"):
-            encontrado = shutil.which(nome)
-            if encontrado:
-                return encontrado
-
-        candidatos = [r"C:\Ghostscript\gswin64c.exe"]
-        for pasta in (r"C:\Program Files\gs", r"C:\Program Files (x86)\gs"):
-            candidatos.extend(glob.glob(os.path.join(pasta, "gs*", "bin", "gswin64c.exe")))
-            candidatos.extend(glob.glob(os.path.join(pasta, "gs*", "bin", "gswin32c.exe")))
-        return next((c for c in candidatos if os.path.isfile(c)), None)
+        """Localiza o Ghostscript instalado junto ao DPrint ou no Windows."""
+        return dprint_localizar_ghostscript()
 
 
     def comprimir_pdf(entrada, saida, resolucao=300):
@@ -11204,7 +11295,7 @@ def gprint_montagem_individual(aba_montagem, app):
     config_individual.grid(row=0, column=0, sticky="nsew")
     config_individual.columnconfigure(0, weight=1)
     config_individual.rowconfigure(2, weight=1)
-    ttk.Label(config_individual, text="GPrint").grid(row=0, column=0, sticky="w")
+    ttk.Label(config_individual, text="DPrint").grid(row=0, column=0, sticky="w")
     ttk.Label(config_individual, text="Montagem individual").grid(
         row=1, column=0, sticky="w", pady=(2, 8))
 
@@ -11929,7 +12020,7 @@ def gprint_montagem_individual(aba_montagem, app):
 
 class RefazerTab(ttk.Frame):
     # ---------- CONFIGURAÇÕES (agora atributos da classe) ----------
-    GS_PATH = r"C:\Ghostscript\gswin64c.exe"
+    GS_PATH = DPRINT_GHOSTSCRIPT or r"C:\Ghostscript\gswin64c.exe"
 
     LARGURA_CM = 45
     ALTURA_CM = 32
@@ -11965,7 +12056,7 @@ class RefazerTab(ttk.Frame):
         # Envio marcado por padrao, mas operador pode desativar para apenas montar.
         self.enviar_refazer_var = tk.BooleanVar(value=True)
         self.enviar_uma_copia_var = tk.BooleanVar(value=False)
-        self.repositorio_refazer = GPrintRefazerRepositorio()
+        self.repositorio_refazer = DPrintRefazerRepositorio()
         self._equipamentos_refazer = {}
         self._filas_refazer = {}
         self._fila_refazer = {}
@@ -12227,7 +12318,7 @@ class RefazerTab(ttk.Frame):
         identificacao = f'LOTE_{lote_curto}_{nome}' if lote_curto else nome
         identificacao = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', identificacao).strip(' .')
         # Limita somente a cópia temporária, preservando o lote no início.
-        identificacao = identificacao[:160].rstrip(' .') or 'GPrint'
+        identificacao = identificacao[:160].rstrip(' .') or 'DPrint'
         with tempfile.TemporaryDirectory(prefix='gprint_ref_miolo_') as pasta_temp:
             entrada_identificada = os.path.join(pasta_temp, identificacao + '.pdf')
             shutil.copy2(entrada, entrada_identificada)
@@ -12733,7 +12824,7 @@ class RefazerTab(ttk.Frame):
         def consultar():
             try:
                 setores = self.app.repositorio_equipamentos.listar_setores()
-            except GPrintCadastroErro as exc:
+            except DPrintCadastroErro as exc:
                 logging.warning('Refazer: cadastro de setores indisponível: %s', exc)
                 setores = None
             try:
@@ -12860,7 +12951,7 @@ class RefazerTab(ttk.Frame):
         identidade = f'{lote}|{base}' if lote else base
         sufixo = hashlib.sha1(identidade.encode('utf-8')).hexdigest()[:6]
         prefixo = f'LOTE_{lote_ascii[:32]}_' if lote_ascii else ''
-        return prefixo + (ascii_nome[:32].rstrip('_.-') or 'GPrint') + '_' + sufixo
+        return prefixo + (ascii_nome[:32].rstrip('_.-') or 'DPrint') + '_' + sufixo
 
     def _enviar_refazer_lpr(self, arquivo_pdf, destino):
         """Envio exclusivo do Refazer com copia TEMPORARIA de nome curto.
@@ -12995,7 +13086,7 @@ class RefazerTab(ttk.Frame):
     def limpar_fila(self):
         if self._refazer_em_execucao or not self._fila_refazer:
             return
-        if messagebox.askyesno('GPrint - Limpar fila', 'Remover todos os itens da fila de retrabalho?', parent=self):
+        if messagebox.askyesno('DPrint - Limpar fila', 'Remover todos os itens da fila de retrabalho?', parent=self):
             self._esvaziar_fila()
 
     def _esvaziar_fila(self):
@@ -13072,7 +13163,7 @@ class RefazerTab(ttk.Frame):
             self.cb_lote.focus_set()
             self.cb_lote.event_generate("<Down>")
         else:
-            messagebox.showinfo('GPrint - Refazer', 'Nenhum lote corresponde à busca.', parent=self)
+            messagebox.showinfo('DPrint - Refazer', 'Nenhum lote corresponde à busca.', parent=self)
         return "break"
 
     def carregar_clientes(self, recarregar=False):
@@ -13084,12 +13175,12 @@ class RefazerTab(ttk.Frame):
         self._carregando_clientes = True
 
         def carregar():
-            repositorio = self.app.repositorio_equipamentos if self.app else GPrintEquipamentosRepository()
+            repositorio = self.app.repositorio_equipamentos if self.app else DPrintEquipamentosRepository()
             try:
                 # Também funciona se o operador abrir Refazer durante a inicialização.
                 repositorio.preparar_banco()
                 clientes, avisos = gprint_clientes_das_pastas(repositorio.listar_pastas_refazer())
-            except GPrintCadastroErro as erro:
+            except DPrintCadastroErro as erro:
                 clientes, avisos = None, [str(erro)]
             self.after(0, self._aplicar_clientes, clientes, avisos)
 
@@ -13135,14 +13226,14 @@ class RefazerTab(ttk.Frame):
                 self.lista_completa = []
                 for iid in self.tree_selecao.get_children():
                     self.tree_selecao.delete(iid)
-                messagebox.showerror('GPrint - Refazer',
+                messagebox.showerror('DPrint - Refazer',
                                      f'Não foi possível acessar a pasta do lote:\n{exc}', parent=self)
                 return
         else:
             try:
                 arquivos_excel = [f for f in os.listdir(pasta) if f.lower().endswith(".xlsx")]
             except OSError as erro:
-                messagebox.showerror('GPrint - Refazer', str(erro), parent=self)
+                messagebox.showerror('DPrint - Refazer', str(erro), parent=self)
                 return
             planilha = None
             for arq in arquivos_excel:
@@ -13186,7 +13277,7 @@ class RefazerTab(ttk.Frame):
             return
         selecionados = self.tree_selecao.selection()
         if not selecionados or not self._origem_lista:
-            messagebox.showinfo("GPrint - Refazer", "Selecione arquivos para adicionar à fila.", parent=self)
+            messagebox.showinfo("DPrint - Refazer", "Selecione arquivos para adicionar à fila.", parent=self)
             return
         self._finalizar_editor_refazer()
         cliente, lote, pasta_lote = self._origem_lista
@@ -13239,11 +13330,11 @@ class RefazerTab(ttk.Frame):
             return
         self._finalizar_editor_refazer()
         if not iids:
-            messagebox.showinfo('GPrint - Refazer', 'Selecione pelo menos uma linha.', parent=self)
+            messagebox.showinfo('DPrint - Refazer', 'Selecione pelo menos uma linha.', parent=self)
             return
         setor = self.cb_setor.get()
         if setor not in self._setores_refazer:
-            messagebox.showwarning('GPrint - Refazer', 'Selecione um setor ativo.', parent=self)
+            messagebox.showwarning('DPrint - Refazer', 'Selecione um setor ativo.', parent=self)
             return
         maquina = self.cb_maquina.get()
         fila = self.cb_fila_refazer.get()
@@ -13262,7 +13353,7 @@ class RefazerTab(ttk.Frame):
                         maquina, fila, tipo)
                 except ValueError as exc:
                     messagebox.showwarning(
-                        'GPrint - Refazer: equipamento e fila',
+                        'DPrint - Refazer: equipamento e fila',
                         f'{exc}\n\nConfira a máquina e a fila antes de aplicar.', parent=self)
                     return
 
@@ -13387,7 +13478,7 @@ class RefazerTab(ttk.Frame):
             else:
                 opcoes = self._filas_para_refazer(valores[4], self._tipo_linha_refazer(iid))
                 if not opcoes:
-                    messagebox.showinfo('GPrint - Refazer',
+                    messagebox.showinfo('DPrint - Refazer',
                         'Selecione primeiro uma maquina compativel com filas cadastradas.', parent=self)
                     return
             widget = ttk.Combobox(self.tree_edicao, values=opcoes, state='readonly')
@@ -13427,7 +13518,7 @@ class RefazerTab(ttk.Frame):
 
     def _erro_refazer(self, exc):
         logging.error('Falha no Refazer', exc_info=exc)
-        messagebox.showerror('GPrint - Refazer',
+        messagebox.showerror('DPrint - Refazer',
                              'Não foi possível concluir o processamento.\n' + str(exc),
                              parent=self)
 
@@ -13458,7 +13549,7 @@ class RefazerTab(ttk.Frame):
             self.status_var.set('Pronto para o próximo Refazer')
             if self.app.permitir_trabalho():
                 (messagebox.showwarning if alerta else messagebox.showinfo)(
-                    'GPrint - Resultado do Refazer', resumo, parent=self)
+                    'DPrint - Resultado do Refazer', resumo, parent=self)
             else:
                 logging.info('Refazer: %s', resumo)
         finally:
@@ -13467,13 +13558,13 @@ class RefazerTab(ttk.Frame):
     def mostrar_resumo_perdas(self):
         if not self.app.conta.admin or not self.app.permitir_trabalho():
             return
-        GPrintJanelaResumoPerdas(self, self.repositorio_refazer, self.app.repositorio_equipamentos)
+        DPrintJanelaResumoPerdas(self, self.repositorio_refazer, self.app.repositorio_equipamentos)
 
     def _executar_refazer_impl(self):
         self._finalizar_editor_refazer()
         iids = self.tree_edicao.get_children()
         if not iids:
-            messagebox.showinfo('GPrint - Refazer', 'Adicione arquivos à fila antes de processar.', parent=self)
+            messagebox.showinfo('DPrint - Refazer', 'Adicione arquivos à fila antes de processar.', parent=self)
             return
         try:
             for iid in iids:
@@ -13485,11 +13576,11 @@ class RefazerTab(ttk.Frame):
                     raise ValueError(f"{valores[0]}: selecione um setor ativo.")
             plano_destinos = self._validar_destinos_refazer()
         except ValueError as exc:
-            messagebox.showwarning('GPrint - Refazer: destino de impressão', str(exc), parent=self)
+            messagebox.showwarning('DPrint - Refazer: destino de impressão', str(exc), parent=self)
             return
         total_envios = sum(destino['envios'] for destino in plano_destinos.values())
         if total_envios:
-            if not messagebox.askyesno('GPrint - Confirmar envio do Refazer',
+            if not messagebox.askyesno('DPrint - Confirmar envio do Refazer',
                     f'Serão feitos {total_envios} envio(s) LPR para {len(plano_destinos)} PDF(s).\n\n'
                     'Confirme se máquina e fila estão corretas.\n'
                     'Cada PDF de capa terá a quantidade informada na sua linha.', parent=self):
@@ -13723,21 +13814,21 @@ from datetime import datetime, timedelta
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-GPRINT_MODOS_MIOLO_HISTORICO = (
+DPRINT_MODOS_MIOLO_HISTORICO = (
     'refazer_miolo', 'corta_empilha_rotacionado', 'Corta_empilha', 'grampo', 'dois_na_folha',
     'dois_na_folha_rotacionado', 'um_na_folha_atexco', 'um_na_folha',
 )
 
 
-GPRINT_MODOS_CAPA_HISTORICO = ('capa_marcacao', 'mesclagem', 'envio', 'refazer_capa')
+DPRINT_MODOS_CAPA_HISTORICO = ('capa_marcacao', 'mesclagem', 'envio', 'refazer_capa')
 
 
 def gprint_material_historico(pilha, arquivo, modo):
     """Identifica a operação registrada, com fallback para registros sem modo."""
     modo = str(modo or '').strip().lower()
-    if modo in GPRINT_MODOS_CAPA_HISTORICO:
+    if modo in DPRINT_MODOS_CAPA_HISTORICO:
         return 'Capa'
-    if modo in (item.lower() for item in GPRINT_MODOS_MIOLO_HISTORICO):
+    if modo in (item.lower() for item in DPRINT_MODOS_MIOLO_HISTORICO):
         return 'Miolo'
     origem = str(pilha or '').upper()
     if 'UICLAP_MIOLO_' in origem:
@@ -13870,14 +13961,14 @@ def gprint_resumo_historico_agrupado(grupos):
                 r['capa_pdfs_enviados'] += eventos
                 if modo in ('envio', 'refazer_capa'):
                     r['capa_capas_enviadas'] += quantidade
-            elif status in GPRINT_FALHAS_ENVIO:
+            elif status in DPRINT_FALHAS_ENVIO:
                 r['capa_falhas_lpr'] += eventos
         elif material == 'Miolo':
             if status == 'Montagem OK':
                 r['miolo_pdfs_montados'] += eventos
             elif status == 'Enviado':
                 r['miolo_envios_lpr'] += eventos
-            elif status in GPRINT_FALHAS_ENVIO:
+            elif status in DPRINT_FALHAS_ENVIO:
                 r['miolo_falhas_lpr'] += eventos
             elif status == 'Salvo':
                 r['miolo_pdfs_salvos'] += eventos
@@ -13888,8 +13979,8 @@ def gprint_resumo_historico_agrupado(grupos):
 
 def gprint_tipo_historico_sql():
     """Classificacao no SQL, compativel com a exibicao de eventos antigos."""
-    modos_capa = ','.join(f"'{modo}'" for modo in GPRINT_MODOS_CAPA_HISTORICO)
-    modos_miolo = ','.join(f"'{modo.lower()}'" for modo in GPRINT_MODOS_MIOLO_HISTORICO)
+    modos_capa = ','.join(f"'{modo}'" for modo in DPRINT_MODOS_CAPA_HISTORICO)
+    modos_miolo = ','.join(f"'{modo.lower()}'" for modo in DPRINT_MODOS_MIOLO_HISTORICO)
     return ("CASE "
             f"WHEN lower(trim(modo)) IN ({modos_capa}) THEN 'Capa' "
             f"WHEN lower(trim(modo)) IN ({modos_miolo}) THEN 'Miolo' "
@@ -13903,10 +13994,10 @@ def gprint_tipo_historico_sql():
             "ELSE 'Outro' END")
 
 
-GPRINT_FALHAS_ENVIO = ('Falha no envio', 'Timeout no envio', 'Falha no reenvio', 'Timeout no reenvio')
+DPRINT_FALHAS_ENVIO = ('Falha no envio', 'Timeout no envio', 'Falha no reenvio', 'Timeout no reenvio')
 
 
-GPRINT_PERIODOS = ('Semana atual', 'Semana passada', 'Mês atual', 'Últimos 3 meses')
+DPRINT_PERIODOS = ('Semana atual', 'Semana passada', 'Mês atual', 'Últimos 3 meses')
 
 
 def gprint_intervalo_periodo(periodo, hoje):
@@ -13945,7 +14036,7 @@ def gprint_identificar_cliente(*referencias):
 
 
 @dataclass
-class GPrintProducaoSemanal:
+class DPrintProducaoSemanal:
     capas_mescladas: int = 0
     envios_miolo: int = 0
     miolo_pb: int = 0
@@ -13975,10 +14066,10 @@ def gprint_comparar_producao(caminho, logins, inicio, fim, *, categoria='Todos',
                             destaques=None):
     """Conta unidades nos PDFs finais de capa e envios aceitos de miolo."""
     gprint_checar_banco_central(caminho)
-    totais = {login: GPrintProducaoSemanal() for login in logins}
+    totais = {login: DPrintProducaoSemanal() for login in logins}
     tipo = gprint_tipo_historico_sql()
     maquinas, clientes = {}, {}
-    with closing(sqlite3.connect(GPrintBancosAdministrativos._uri_banco(Path(caminho)),
+    with closing(sqlite3.connect(DPrintBancosAdministrativos._uri_banco(Path(caminho)),
                                  uri=True, timeout=10)) as conexao:
         colunas = {c[1] for c in conexao.execute('PRAGMA table_info(logs)')}
         cliente_sql = 'cliente' if 'cliente' in colunas else "''"
@@ -14011,7 +14102,7 @@ def gprint_comparar_producao(caminho, logins, inicio, fim, *, categoria='Todos',
             if login not in totais:
                 if not incluir_anteriores:
                     continue
-                totais[login] = GPrintProducaoSemanal()
+                totais[login] = DPrintProducaoSemanal()
             producao = totais[login]
             if mescla and material == 'Capa':
                 producao.capas_mescladas += unidades
@@ -14063,7 +14154,7 @@ def gprint_ranking_producao(dados, metrica='capas_mescladas'):
 
 def gprint_metricas_diarias(caminho, inicio, fim):
     gprint_checar_banco_central(caminho)
-    with closing(sqlite3.connect(GPrintBancosAdministrativos._uri_banco(Path(caminho)),
+    with closing(sqlite3.connect(DPrintBancosAdministrativos._uri_banco(Path(caminho)),
                                  uri=True, timeout=10)) as banco:
         colunas = {r[1] for r in banco.execute('PRAGMA table_info(logs)')}
         cliente = 'cliente' if 'cliente' in colunas else "''"
@@ -14096,7 +14187,7 @@ def gprint_metricas_diarias(caminho, inicio, fim):
         return dados
 
 
-class GPrintMetricasTab(ttk.Frame):
+class DPrintMetricasTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=16)
         self.caminho = app.log_db_path
@@ -14392,7 +14483,7 @@ class GPrintMetricasTab(ttk.Frame):
             c.create_text(x, base+21, text=rotulo, fill=cores.fg)
 
 
-class GPrintPerfilTab(ttk.Frame):
+class DPrintPerfilTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=(8, 6))
         self.app = app
@@ -14405,7 +14496,7 @@ class GPrintPerfilTab(ttk.Frame):
         abas.pack(fill='both', expand=True)
         visao = ttk.Frame(abas, padding=12)
         abas.add(visao, text='Visão geral')
-        self.preferencias = GPrintPreferenciasTab(abas, app)
+        self.preferencias = DPrintPreferenciasTab(abas, app)
         abas.add(self.preferencias, text='Preferências pessoais')
         visao.columnconfigure(0, weight=1)
         visao.rowconfigure(3, weight=1)
@@ -14432,7 +14523,7 @@ class GPrintPerfilTab(ttk.Frame):
 
         controle = ttk.Frame(visao)
         controle.grid(row=1, column=0, sticky='ew', pady=(12, 8))
-        self.filtro_periodo = ttk.Combobox(controle, state='readonly', width=16, values=GPRINT_PERIODOS)
+        self.filtro_periodo = ttk.Combobox(controle, state='readonly', width=16, values=DPRINT_PERIODOS)
         self.filtro_periodo.current(0)
         self.filtro_periodo.pack(side='left', padx=(0, 8))
         self.filtro_periodo.bind('<<ComboboxSelected>>', self.consultar)
@@ -14501,7 +14592,7 @@ class GPrintPerfilTab(ttk.Frame):
         conta = self.app.conta
         self.nome_texto.set(conta.nome or conta.login)
         identidade = f'@{conta.login}  ·  ' if conta.nome else ''
-        self.identidade_texto.set(identidade + GPRINT_PERFIS[conta.perfil])
+        self.identidade_texto.set(identidade + DPRINT_PERFIS[conta.perfil])
         self.atualizar_sessao()
 
     def atualizar_sessao(self):
@@ -14541,7 +14632,7 @@ class GPrintPerfilTab(ttk.Frame):
                 dados = gprint_comparar_producao(caminho, perfis, inicio, fim,
                     categoria=categoria, filtro_maquina=maquina, opcoes_maquinas=opcoes,
                     incluir_anteriores=True, destaques=destaques)
-            except (GPrintBancoIndisponivel, OSError, sqlite3.Error, ValueError):
+            except (DPrintBancoIndisponivel, OSError, sqlite3.Error, ValueError):
                 logging.exception('Não foi possível consultar a produção do período.')
                 self._resposta.put(None)
                 return
@@ -14701,7 +14792,7 @@ class HistoricoTab(ttk.Frame):
         self.usar_data = tk.BooleanVar(value=True)
         ttk.Label(acoes, text="Período").pack(side=tk.LEFT, padx=(0, 4))
         self.filtro_periodo = ttk.Combobox(acoes, state='readonly', width=17,
-                                           values=(*GPRINT_PERIODOS, 'Personalizado'))
+                                           values=(*DPRINT_PERIODOS, 'Personalizado'))
         self.filtro_periodo.set('Personalizado')
         self.filtro_periodo.pack(side=tk.LEFT, padx=(0, 10))
         self.filtro_periodo.bind('<<ComboboxSelected>>', self._aplicar_periodo)
@@ -14834,7 +14925,7 @@ class HistoricoTab(ttk.Frame):
             filtros.append("lower(trim(modo)) = 'capa_marcacao'")
         etapas = {"Capas individuais": ("Montagem OK", "Montagem Erro"),
                   "Montagem": ("Montagem OK", "Montagem Erro"), "Mesclagem": ("Mesclagem OK", "Mesclagem Erro"),
-                  "Envio LPR": ("Enviado",), "Falha LPR": GPRINT_FALHAS_ENVIO,
+                  "Envio LPR": ("Enviado",), "Falha LPR": DPRINT_FALHAS_ENVIO,
                   "Salvo sem envio": ("Salvo", "Não enviado (manual)", "Falha ao salvar")}
         if etapa in etapas:
             choices = etapas[etapa]
@@ -14894,7 +14985,7 @@ class HistoricoTab(ttk.Frame):
             origem = 'central'
             try:
                 gprint_checar_banco_central(caminho)
-            except (GPrintBancoIndisponivel, OSError):
+            except (DPrintBancoIndisponivel, OSError):
                 caminho = self.app.log_db_local_path
                 origem = 'local'
                 if not os.path.isfile(caminho):
@@ -14969,16 +15060,16 @@ class HistoricoTab(ttk.Frame):
             erro = resultado[1]
             self.lbl_estado.configure(text="Não foi possível consultar o histórico.")
             if isinstance(erro, FileNotFoundError):
-                messagebox.showwarning("GPrint - Histórico indisponível",
+                messagebox.showwarning("DPrint - Histórico indisponível",
                                        "Não foi possível acessar o banco de dados da produção.\n\n"
                                        "Verifique se a pasta 'produção' está online.\n"
                                        "Se o problema continuar, INFORME O GUILHERME.", parent=self)
             else:
-                messagebox.showerror("GPrint - Histórico", f"Falha ao consultar histórico: {erro}", parent=self)
+                messagebox.showerror("DPrint - Histórico", f"Falha ao consultar histórico: {erro}", parent=self)
             return
         _, rows, resumo, usuarios, origem, final, individuais = resultado
         if origem == 'local':
-            messagebox.showwarning("GPrint - Histórico local",
+            messagebox.showwarning("DPrint - Histórico local",
                                    "O histórico central da produção não está acessível.\n"
                                    "Os dados exibidos são somente do banco local desta estação.\n\n"
                                    "Verifique o diretório 'produção' e, se necessário, INFORME O GUILHERME.",
@@ -15108,7 +15199,7 @@ class HistoricoTab(ttk.Frame):
         if row[9] == 'Enviado':
             mensagem += ('\n\nEnviado significa sucesso da rotina LPR, '
                          'não confirma que a impressora terminou fisicamente.')
-        messagebox.showinfo('GPrint - Detalhes do registro', mensagem, parent=self)
+        messagebox.showinfo('DPrint - Detalhes do registro', mensagem, parent=self)
 
 if __name__ == "__main__":
     # O executavel filho precisa resolver as funcoes do pool antes de abrir a interface.
@@ -15123,19 +15214,19 @@ if __name__ == "__main__":
     if sys.platform == 'win32':
         try:
             resultado = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                ctypes.c_wchar_p('Docuprint.GPrint')
+                ctypes.c_wchar_p('Docuprint.DPrint')
             )
             if resultado != 0:
-                logging.warning("Falha ao identificar GPrint na barra de tarefas: %s", resultado)
+                logging.warning("Falha ao identificar DPrint na barra de tarefas: %s", resultado)
         except (AttributeError, OSError) as erro:
-            logging.warning("Falha ao identificar GPrint na barra de tarefas: %s", erro)
+            logging.warning("Falha ao identificar DPrint na barra de tarefas: %s", erro)
 
     if verificar_data_limite():
         root = TkinterDnD.Tk()
         root.withdraw()
         gprint_aplicar_icone(root)
         estilo = Style(theme=CONFIG.get('tema', 'darkly'))
-        acessos = GPrintAcessos()
+        acessos = DPrintAcessos()
         if '--criar-admin' in sys.argv[1:]:
             try:
                 gprint_configurar_admin(root, acessos)
