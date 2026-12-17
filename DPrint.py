@@ -874,21 +874,22 @@ class DPrintIndicadoresAndamento:
     Nao cria threads, nao consulta a rede e nao altera a rotina de processamento.
     A RAM continua visivel em repouso; o cronometro roda apenas durante o trabalho.
     """
-    def __init__(self, quadro, linha_ram=1):
+    def __init__(self, quadro, linha_ram=1, mostrar_ram=True):
         self.quadro = quadro
         self.inicio = None
         self._ram_after = None
         self._tempo_after = None
         self._cor_atual = None
 
-        ttk.Label(quadro, text='RAM do computador:').grid(
-            row=linha_ram, column=0, padx=5, pady=4, sticky='w')
-        self.barra_ram = ttk.Progressbar(
-            quadro, mode='determinate', maximum=100, bootstyle='success')
-        self.barra_ram.grid(
-            row=linha_ram, column=1, sticky='ew', padx=5, pady=4)
-        self.valor_ram = ttk.Label(quadro, text='--%  |  aguardando leitura', anchor='e')
-        self.valor_ram.grid(row=linha_ram, column=2, padx=5, pady=4, sticky='e')
+        if mostrar_ram:
+            ttk.Label(quadro, text='RAM do computador:').grid(
+                row=linha_ram, column=0, padx=5, pady=4, sticky='w')
+            self.barra_ram = ttk.Progressbar(
+                quadro, mode='determinate', maximum=100, bootstyle='success')
+            self.barra_ram.grid(
+                row=linha_ram, column=1, sticky='ew', padx=5, pady=4)
+            self.valor_ram = ttk.Label(quadro, text='--%  |  aguardando leitura', anchor='e')
+            self.valor_ram.grid(row=linha_ram, column=2, padx=5, pady=4, sticky='e')
 
         ttk.Label(quadro, text='Tempo decorrido:').grid(
             row=linha_ram + 1, column=0, padx=5, pady=4, sticky='w')
@@ -898,7 +899,8 @@ class DPrintIndicadoresAndamento:
 
         quadro.bind('<Destroy>', self._ao_destruir, add='+')
         # Nao bloquear a abertura consultando RAM durante a construcao da tela.
-        self._ram_after = quadro.after(600, self._atualizar_ram)
+        if mostrar_ram:
+            self._ram_after = quadro.after(600, self._atualizar_ram)
 
     def _atualizar_ram(self):
         self._ram_after = None
@@ -2323,7 +2325,7 @@ class DPrintAcessos:
             con.execute("""UPDATE contas SET excluido=1, ativo=0, sal=?, segredo=?, revisao=revisao+1
                            WHERE login=?""", (b'', b'', login))
 
-    def salvar(self, admin, login, perfil, ativo=True, senha=None, criar=False):
+    def salvar(self, admin, login, perfil, ativo=True, senha=None, criar=False, nome=""):
         login = self._login(login)
         if perfil not in DPRINT_PERFIS or (perfil == 'admin' and not criar):
             raise ValueError('Para alterar um perfil existente, escolha Impressão ou Pré-impressão.')
@@ -2335,9 +2337,11 @@ class DPrintAcessos:
             if criar:
                 if perfil == 'admin':
                     con.execute('DROP INDEX IF EXISTS idx_admin_unico')
+                if not self._tem_coluna_contas(con, 'nome'):
+                    con.execute("ALTER TABLE contas ADD COLUMN nome TEXT NOT NULL DEFAULT ''")
                 try:
-                    con.execute('INSERT INTO contas(login,perfil,ativo,sal,segredo) VALUES (?,?,?,?,?)',
-                                (login, perfil, int(ativo), *credencial))
+                    con.execute('INSERT INTO contas(login,perfil,ativo,sal,segredo,nome) VALUES (?,?,?,?,?,?)',
+                                (login, perfil, int(ativo), *credencial, nome))
                 except sqlite3.IntegrityError as erro:
                     raise ValueError('Já existe uma conta com esse login.') from erro
             else:
@@ -2594,7 +2598,7 @@ def gprint_buscar_atualizacao(executavel):
 
 
 def gprint_minimo_senha(perfil):
-    return 5 if perfil == 'admin' else 10
+    return 7
 
 
 def gprint_solicitar_nova_senha(parent, titulo, perfil='impressao'):
@@ -2634,7 +2638,7 @@ class DPrintCadastroContasTab(ttk.Frame):
         self.login = tk.StringVar()
         self.perfil = tk.StringVar(value=DPRINT_PERFIS['impressao'])
         self.ativo = tk.BooleanVar(value=True)
-        ttk.Label(formulario, text='Login').pack(side='left')
+        ttk.Label(formulario, text='Login ou nome').pack(side='left')
         ttk.Entry(formulario, textvariable=self.login, width=19).pack(side='left', padx=(6, 12))
         ttk.Combobox(formulario, textvariable=self.perfil, state='readonly', width=19,
                      values=list(DPRINT_PERFIS.values())).pack(side='left')
@@ -2733,8 +2737,16 @@ class DPrintCadastroContasTab(ttk.Frame):
         if not self.app.permitir_trabalho():
             return
         try:
+            nome = ''
             if criar:
-                login, ativo = self.login.get(), self.ativo.get()
+                login, ativo = self.login.get().strip(), self.ativo.get()
+                if len(login.split()) > 1:
+                    nome = ' '.join(login.split()).upper()
+                    if len(nome) > 80:
+                        raise ValueError('Informe um nome com até 80 caracteres.')
+                    sem_acento = unicodedata.normalize('NFKD', login).encode('ascii', 'ignore').decode()
+                    login = re.sub(r'[^a-z0-9]+', '.', sem_acento.lower()).strip('.')[:32].rstrip('.')
+                login = self.app.acessos._login(login)
                 perfil = next((k for k, v in DPRINT_PERFIS.items() if v == self.perfil.get()), '')
             else:
                 selecao = self.tabela.selection()
@@ -2751,7 +2763,7 @@ class DPrintCadastroContasTab(ttk.Frame):
                 senha = gprint_solicitar_nova_senha(self, f'DPrint - Senha de {login}', perfil=perfil)
                 if senha is None or not self.app.permitir_trabalho():
                     return
-            self.app.acessos.salvar(self.app.conta, login, perfil, ativo, senha, criar=criar)
+            self.app.acessos.salvar(self.app.conta, login, perfil, ativo, senha, criar=criar, nome=nome)
         except (ValueError, OSError, sqlite3.Error) as erro:
             messagebox.showerror('DPrint - Acessos', str(erro), parent=self)
             return
@@ -3531,6 +3543,104 @@ def gprint_criar_seletor_impressao(painel, impressora_var, envio_automatico_var)
     return seletor
 
 
+class BarraRecursoPC(tk.Canvas):
+    CORES = {'success': '#62C993', 'warning': '#FFD04D', 'danger': '#F58B89'}
+
+    def __init__(self, parent, nome):
+        super().__init__(parent, width=140, height=24, highlightthickness=0,
+                         borderwidth=0, background='#EDF1F5')
+        self.nome = nome
+        self.percentual = None
+        self.preenchimento = self.create_rectangle(0, 0, 0, 0, width=0)
+        self.sombras = [
+            self.create_text(0, 0, font=('Segoe UI', 9, 'bold'))
+            for _ in range(4)
+        ]
+        self.rotulo = self.create_text(0, 0, fill='#17232D', font=('Segoe UI', 9, 'bold'))
+        self.bind('<<ThemeChanged>>', lambda event: self._desenhar(), add='+')
+        self.bind('<Configure>', lambda event: self._desenhar())
+
+    def atualizar(self, percentual):
+        self.percentual = percentual
+        self._desenhar()
+
+    def _desenhar(self):
+        largura, altura = self.winfo_width(), self.winfo_height()
+        if largura < 3 or altura < 3:
+            return
+        percentual = self.percentual
+        proporcao = max(0, min(100, percentual or 0)) / 100
+        self.coords(self.preenchimento, 0, 0, largura * proporcao, altura)
+        self.itemconfigure(self.preenchimento, fill=self.CORES.get(gprint_cor_ram(percentual), ''))
+        self.coords(self.rotulo, largura / 2, altura / 2)
+        valor = '—' if percentual is None else f'{percentual:.0f}%'
+        estilo = ttk.Style()
+        fundo = estilo.lookup('TFrame', 'background') or '#EDF1F5'
+        canais = [canal / 65535 for canal in self.winfo_rgb(fundo)]
+        linear = [canal / 12.92 if canal <= 0.04045 else
+                  ((canal + 0.055) / 1.055) ** 2.4 for canal in canais]
+        luminancia = sum(canal * peso for canal, peso in zip(linear, (0.2126, 0.7152, 0.0722)))
+        texto = '#000000' if luminancia >= 0.179 else '#FFFFFF'
+        self.configure(background=fundo)
+        rotulo = f'{self.nome}  {valor}'
+        sombra = '#FFFFFF' if texto == '#000000' else '#17232D'
+        for item, (dx, dy) in zip(self.sombras, ((-1, 0), (1, 0), (0, -1), (0, 1))):
+            self.coords(item, largura / 2 + dx, altura / 2 + dy)
+            self.itemconfigure(item, text=rotulo, fill=sombra)
+        self.itemconfigure(self.rotulo, text=rotulo, fill=texto)
+
+
+class DPrintRecursosPC(ttk.Frame):
+    def __init__(self, parent, caminho_disco, ao_atualizar=None):
+        super().__init__(parent)
+        self.caminho_disco = caminho_disco
+        self.ao_atualizar = ao_atualizar
+        self._amostra_cpu = None
+        self.barras = []
+        for coluna, nome in enumerate(('RAM', 'Processador', 'Armazenamento')):
+            self.columnconfigure(coluna, weight=1, uniform='recursos')
+            barra = BarraRecursoPC(self, nome)
+            barra.grid(row=0, column=coluna, sticky='ew', padx=(0, 6))
+            self.barras.append(barra)
+        self._timer = self.after(600, self._atualizar)
+        self.bind('<Destroy>', self._destruir, add='+')
+
+    def _destruir(self, evento):
+        if evento.widget is self and self._timer is not None:
+            self.after_cancel(self._timer)
+
+    def _percentual_cpu(self):
+        if os.name != 'nt':
+            return None
+        ocioso, kernel, usuario = (ctypes.c_uint64() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(ocioso), ctypes.byref(kernel), ctypes.byref(usuario)):
+            return None
+        total = kernel.value + usuario.value
+        anterior, self._amostra_cpu = self._amostra_cpu, (ocioso.value, total)
+        if anterior is None or total <= anterior[1]:
+            return None
+        return max(0, min(100, 100 * (1 - (ocioso.value - anterior[0]) / (total - anterior[1]))))
+
+    def _atualizar(self):
+        self._timer = None
+        try:
+            uso = shutil.disk_usage(self.caminho_disco)
+            armazenamento = 100 * uso.used / uso.total if uso.total else None
+        except OSError:
+            armazenamento = None
+        valores = (gprint_percentual_ram_pc(), self._percentual_cpu(), armazenamento)
+        for barra, percentual in zip(self.barras, valores):
+            barra.atualizar(percentual)
+        if self.ao_atualizar:
+            self.ao_atualizar()
+        self._timer = self.after(DPRINT_RAM_INTERVALO_MS, self._atualizar)
+
+
+DPRINT_PASTA_PDFS_MIOLO = Path.home() / "Desktop" / "PDFs_PROCESSADOS"
+DPRINT_PASTA_LOTE_MIOLO = re.compile(r"MIOLO_[0-9]{8}_[0-9]{6}_[0-9a-f]{6}")
+
+
 class MioloTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -3542,6 +3652,8 @@ class MioloTab(ttk.Frame):
         self.thread = None
         self.cancelamento = threading.Event()
         self.log_queue = queue.Queue()
+        self.limpando_pdfs = False
+        self._resultado_limpeza = queue.SimpleQueue()
         self._progresso_miolo = None
         self._progresso_exibido = None
         self.impressora_var = tk.StringVar()
@@ -3754,7 +3866,14 @@ class MioloTab(ttk.Frame):
 
         self.progress_label = ttk.Label(progress_frame, text="0/0")
         self.progress_label.grid(row=0, column=2, padx=5, pady=5, sticky='e')
-        self.indicadores_miolo = DPrintIndicadoresAndamento(progress_frame)
+        self.indicadores_miolo = DPrintIndicadoresAndamento(progress_frame, mostrar_ram=False)
+        recursos = DPrintRecursosPC(
+            progress_frame, DPRINT_PASTA_PDFS_MIOLO.anchor, self._atualizar_botao_limpeza)
+        recursos.grid(row=1, column=0, columnspan=3, sticky='ew', padx=5, pady=4)
+        self.btn_limpar_pdfs = ttk.Button(
+            recursos, text='Limpar PDFs processados', command=self._limpar_pdfs_miolo,
+            bootstyle='danger-outline', state='disabled')
+        self.btn_limpar_pdfs.grid(row=0, column=3, sticky='e')
 
         # ================= STATUS =================
         status_frame = ttk.Frame(main_frame)
@@ -3784,6 +3903,62 @@ class MioloTab(ttk.Frame):
         )
         self.btn_cancelar.grid(row=0, column=2, padx=(8, 0), sticky="e")
 
+    def _atualizar_botao_limpeza(self):
+        self.btn_limpar_pdfs.configure(
+            state='disabled' if self.app._trabalho_ativo() else 'normal')
+
+    def _limpar_pdfs_miolo(self):
+        if self.app._trabalho_ativo() or not self.app.permitir_trabalho():
+            return
+        if not messagebox.askyesno(
+                'Limpar PDFs processados',
+                f'Excluir permanentemente as pastas de lotes de Miolo em:\n'
+                f'{DPRINT_PASTA_PDFS_MIOLO}\n\n'
+                'Os PDFs desses lotes não estarão mais disponíveis para reenvio.',
+                default=messagebox.NO, parent=self):
+            return
+        if self.app._trabalho_ativo() or not self.app.permitir_trabalho():
+            return
+        self.limpando_pdfs = True
+        self._atualizar_botao_limpeza()
+
+        def limpar():
+            removidos, falhas = 0, []
+            raiz = DPRINT_PASTA_PDFS_MIOLO
+            try:
+                if raiz.is_symlink() or raiz.is_junction():
+                    raise OSError('A pasta de PDFs aponta para outro local.')
+                for pasta in raiz.iterdir() if raiz.exists() else ():
+                    if not DPRINT_PASTA_LOTE_MIOLO.fullmatch(pasta.name):
+                        continue
+                    try:
+                        if pasta.is_dir() and not pasta.is_symlink() and not pasta.is_junction():
+                            shutil.rmtree(pasta)
+                            removidos += 1
+                    except OSError as erro:
+                        falhas.append(str(erro))
+            except OSError as erro:
+                falhas.append(str(erro))
+            self._resultado_limpeza.put((removidos, falhas))
+
+        threading.Thread(target=limpar, daemon=True).start()
+
+    def _concluir_limpeza_pdfs(self):
+        try:
+            removidos, falhas = self._resultado_limpeza.get_nowait()
+        except queue.Empty:
+            return
+        self.limpando_pdfs = False
+        self._atualizar_botao_limpeza()
+        resumo = f'Pastas de lotes removidas: {removidos}.'
+        if falhas:
+            for falha in falhas:
+                self.log(falha, 'ERRO')
+            messagebox.showwarning(
+                'Limpar PDFs processados', resumo + '\nConfira as falhas no log.', parent=self)
+        else:
+            messagebox.showinfo('Limpar PDFs processados', resumo, parent=self)
+
     def atualizar_equipamentos(self, equipamentos):
         anterior = self.impressora_var.get()
         self.equipamentos_disponiveis = {gprint_nome_maquina(x): x for x in equipamentos}
@@ -3797,6 +3972,7 @@ class MioloTab(ttk.Frame):
             self.impressora_var.set('')
 
     def atualizar_log_queue(self):
+        self._concluir_limpeza_pdfs()
         progresso = self._progresso_miolo
         if progresso is not None and progresso != self._progresso_exibido:
             self._atualizar_progresso_miolo(*progresso)
@@ -3821,7 +3997,7 @@ class MioloTab(ttk.Frame):
             logging.info(mensagem)
 
     def iniciar_processamento(self):
-        if self.finalizando or not self.app.permitir_trabalho():
+        if self.limpando_pdfs or self.finalizando or not self.app.permitir_trabalho():
             return
         equipamento = getattr(self, 'equipamentos_disponiveis', {}).get(self.impressora_var.get())
         if not equipamento:
@@ -3848,6 +4024,7 @@ class MioloTab(ttk.Frame):
         self._progresso_miolo = None
         self._progresso_exibido = None
         self.processando = True
+        self._atualizar_botao_limpeza()
         self.btn_processar.config(state='disabled', text='⏳ Processando...')
         self.btn_select.config(state='disabled')
         self.btn_cancelar.config(state='normal')
@@ -3956,8 +4133,7 @@ class MioloTab(ttk.Frame):
     def _executar_lote_miolo(self, opcoes):
         inicio_execucao = datetime.now()
         inicio_cronometro = time.monotonic()
-        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-        output_dir = os.path.join(desktop, "PDFs_PROCESSADOS")
+        output_dir = DPRINT_PASTA_PDFS_MIOLO
         os.makedirs(output_dir, exist_ok=True)
         # Cada execução fica em uma pasta independente (evita sobrescrever
         # PDFs de outra pilha/execução e mantém a raiz organizada).
@@ -6112,7 +6288,7 @@ class Application:
     def _trabalho_ativo(self):
         return any((
             self.processamento_em_andamento,
-            self.aba_miolo.processando, self.aba_miolo.finalizando,
+            self.aba_miolo.processando, self.aba_miolo.finalizando, self.aba_miolo.limpando_pdfs,
             self.aba_hotfolder.sending,
             self.aba_refazer._refazer_em_execucao,
         ))
@@ -6498,7 +6674,9 @@ class Application:
         self.progress_percent_label = ttk.Label(
             progress_frame, text="0%", font=('Helvetica', 9, 'bold'))
         self.progress_percent_label.grid(row=0, column=2, padx=5, pady=5, sticky='e')
-        self.indicadores_capa = DPrintIndicadoresAndamento(progress_frame)
+        self.indicadores_capa = DPrintIndicadoresAndamento(progress_frame, mostrar_ram=False)
+        recursos = DPrintRecursosPC(progress_frame, tempfile.gettempdir())
+        recursos.grid(row=1, column=0, columnspan=3, sticky='ew', padx=5, pady=4)
         
         # ================= STATUS E AÇÃO =================
         status_frame = ttk.Frame(main_frame)

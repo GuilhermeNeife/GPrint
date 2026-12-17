@@ -89,7 +89,7 @@ try {
     $manifestoTmp = $manifesto + '.' + [Guid]::NewGuid().ToString('N') + '.part'
     [IO.File]::WriteAllText($manifestoTmp, $arquivo, [Text.Encoding]::ASCII)
     if ([IO.File]::Exists($manifesto)) {
-        [IO.File]::Replace($manifestoTmp, $manifesto, $null)
+        [IO.File]::Replace($manifestoTmp, $manifesto, [System.Management.Automation.Language.NullString]::Value)
     } else {
         [IO.File]::Move($manifestoTmp, $manifesto)
     }
