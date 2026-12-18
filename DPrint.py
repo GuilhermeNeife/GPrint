@@ -710,18 +710,9 @@ DEFAULT_CONFIG = {
     'tema': 'darkly',
         # NOVO
     "sangria_padrao_miolo": 3,
-    "montagens_simultaneas_miolo": 1,
     "envios_lpr_simultaneos": 0,
 }
 DPRINT_CONFIG_ESTACAO = ('montagens_simultaneas_miolo', 'envios_lpr_simultaneos')
-
-
-def obter_montagens_simultaneas_miolo():
-    try:
-        valor = int(str(CONFIG.get("montagens_simultaneas_miolo", 1)))
-        return valor if 1 <= valor <= MAX_MONTAGENS_SIMULTANEAS_MIOLO else 1
-    except ValueError:
-        return 1
 
 
 def obter_sangria_padrao_miolo():
@@ -2453,7 +2444,7 @@ class DPrintAcessos:
                                     (login if login is not None else conta.login,)).fetchone()
                 if linha is not None:
                     return self._limites_miolo_validos(*linha)
-        return MAX_ARQUIVOS_TXT_MIOLO, obter_montagens_simultaneas_miolo()
+        return MAX_ARQUIVOS_TXT_MIOLO, 1
 
     def salvar_limites_miolo(self, admin, login, max_txt, montagens):
         login = self._login(login)
@@ -3322,7 +3313,8 @@ class DPrintMontagensTab(ttk.Frame):
             ttk.Entry(self, textvariable=variavel, width=12).grid(
                 row=linha, column=1, sticky='w', padx=(12, 0), pady=4)
         ttk.Label(self, text=f'Use 0 para liberar qualquer quantidade de TXTs. '
-                             f'As montagens vão de 1 a {MAX_MONTAGENS_SIMULTANEAS_MIOLO}.',
+                             f'As montagens vão de 1 a {MAX_MONTAGENS_SIMULTANEAS_MIOLO}. '
+                             'Cada usuário começa com 1. O valor salvo vale a partir do próximo lote.',
                   wraplength=420).grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 12))
         ttk.Button(self, text='Salvar limites', command=self._salvar).grid(row=5, column=0, sticky='w')
 
@@ -3395,7 +3387,7 @@ class DPrintMontagensTab(ttk.Frame):
         messagebox.showinfo('DPrint - Limites do Miolo', f'Limites salvos para {login}.', parent=self)
 
 
-def gprint_enviar_pdf_lpr(log, caminho_arquivo, ip, formato, job_name, copia_numero=1, total_copias=1):
+def gprint_enviar_pdf_lpr(log, caminho_arquivo, ip, formato, job_name, copia_numero=1, total_copias=1, *, direto=False):
     arquivo_temp = None
     try:
         tamanho_mib = os.path.getsize(caminho_arquivo) / (1024 ** 2)
@@ -3403,11 +3395,18 @@ def gprint_enviar_pdf_lpr(log, caminho_arquivo, ip, formato, job_name, copia_num
             f"Enviando cópia {copia_numero}/{total_copias} | {tamanho_mib:.1f} MiB | "
             f"IP: {ip} | Fila: {formato} | Job: {job_name}", "ENVIO"
         )
-        arquivo_temp = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4()}.pdf")
-        shutil.copy2(caminho_arquivo, arquivo_temp)
-        time.sleep(1)
+        opcoes_lpr = {}
+        if direto:
+            arquivo_lpr = os.path.basename(caminho_arquivo)
+            opcoes_lpr['cwd'] = os.path.dirname(os.path.abspath(caminho_arquivo))
+        else:
+            arquivo_temp = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4()}.pdf")
+            shutil.copy2(caminho_arquivo, arquivo_temp)
+            time.sleep(1)
+            arquivo_lpr = arquivo_temp
         resultado = gprint_executar_lpr(
-            ip, ["lpr", "-S", ip, "-P", formato, "-J", job_name, arquivo_temp],
+            ip, ["lpr", "-S", ip, "-P", formato, "-J", job_name, arquivo_lpr],
+            **opcoes_lpr,
             capture_output=True, text=True, timeout=TIMEOUT_LPR_MIOLO_SEGUNDOS,
             errors="replace",
         )
@@ -3530,16 +3529,17 @@ def gprint_montar_item_miolo(processo, pasta_temporaria, sangria_mm, comprimir):
     return saida
 
 
-def gprint_criar_seletor_impressao(painel, impressora_var, envio_automatico_var):
+def gprint_criar_seletor_impressao(painel, impressora_var, envio_automatico_var, *, mostrar_envio=True):
     """Exibe na mesma linha a máquina (nome e IP) e o envio automático."""
     painel.columnconfigure(1, weight=1)
     ttk.Label(painel, text="Impressora:").grid(row=0, column=0, padx=5, pady=5, sticky="w")
     seletor = ttk.Combobox(painel, textvariable=impressora_var, values=[], state="readonly")
     seletor.grid(row=0, column=1, padx=5, pady=5, sticky="ew")
-    ttk.Checkbutton(
-        painel, text="Enviar para impressora automaticamente",
-        variable=envio_automatico_var, bootstyle="success-round-toggle",
-    ).grid(row=0, column=2, padx=5, pady=5, sticky="w")
+    if mostrar_envio:
+        ttk.Checkbutton(
+            painel, text="Enviar para impressora automaticamente",
+            variable=envio_automatico_var, bootstyle="success-round-toggle",
+        ).grid(row=0, column=2, padx=5, pady=5, sticky="w")
     return seletor
 
 
@@ -3641,6 +3641,34 @@ DPRINT_PASTA_PDFS_MIOLO = Path.home() / "Desktop" / "PDFs_PROCESSADOS"
 DPRINT_PASTA_LOTE_MIOLO = re.compile(r"MIOLO_[0-9]{8}_[0-9]{6}_[0-9a-f]{6}")
 
 
+def gprint_nome_saida_miolo(valor, padrao, limite):
+    nome = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(valor or '')).strip(' .')
+    nome = nome[:limite].rstrip(' .') or padrao
+    if re.fullmatch(r'CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]', nome.split('.')[0], re.I):
+        nome = '_' + nome
+    return nome
+
+
+def gprint_pasta_saida_txt_miolo(raiz, processo, id_execucao):
+    from pathlib import PureWindowsPath
+
+    origem = PureWindowsPath(processo['TXT_ORIGEM'])
+    partes = origem.parent.parts
+    grupo = ()
+    for indice in range(len(partes) - 1, 3, -1):
+        if (re.fullmatch(r'PILHA(?:[ _-].+)?', partes[indice], re.I)
+                and partes[indice - 2].casefold() == 'miolo'):
+            grupo = partes[indice - 4:indice + 1]
+            break
+    if not grupo:
+        grupo = (processo['IDENTIFIC'] or origem.stem,)
+    nome_grupo = gprint_nome_saida_miolo('_'.join(grupo), 'LOTE', 200)
+    pasta = Path(raiz) / nome_grupo
+    nome_txt = gprint_nome_saida_miolo(origem.stem, 'TXT', 80)
+    fila = gprint_nome_saida_miolo(processo['FORMATO'], 'SEM_FILA', 48)
+    return pasta / f'{nome_txt}_{id_execucao}' / fila
+
+
 class MioloTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -3719,7 +3747,12 @@ class MioloTab(ttk.Frame):
 
         self.impressao_auto_var = tk.BooleanVar(value=True)
         self.combo_impressora = gprint_criar_seletor_impressao(
-            config_frame, self.impressora_var, self.impressao_auto_var)
+            config_frame, self.impressora_var, self.impressao_auto_var, mostrar_envio=False)
+        modo_saida = ttk.Frame(config_frame)
+        modo_saida.grid(row=0, column=2, padx=5, sticky='w')
+        for texto, enviar in (("Enviar para impressora", True), ("Salvar PDFs processados", False)):
+            ttk.Radiobutton(modo_saida, text=texto, variable=self.impressao_auto_var,
+                            value=enviar).pack(side='left', padx=5)
 
         opcoes_miolo = ttk.Frame(config_frame)
         opcoes_miolo.grid(row=1, column=0, columnspan=3, sticky="w")
@@ -4000,7 +4033,8 @@ class MioloTab(ttk.Frame):
         if self.limpando_pdfs or self.finalizando or not self.app.permitir_trabalho():
             return
         equipamento = getattr(self, 'equipamentos_disponiveis', {}).get(self.impressora_var.get())
-        if not equipamento:
+        automatico = self.impressao_auto_var.get()
+        if automatico and not equipamento:
             messagebox.showwarning('DPrint - Miolo', 'Selecione um equipamento de Miolo cadastrado em Configuracoes > Equipamentos.')
             return
         if not self.processos:
@@ -4010,15 +4044,15 @@ class MioloTab(ttk.Frame):
             return
 
         # Captura os valores de Tkinter antes de iniciar o trabalho em segundo plano.
-        self.equipamento_execucao = equipamento.copy()
+        self.equipamento_execucao = (equipamento or {}).copy()
         opcoes = {
             'sangria': obter_sangria_padrao_miolo(),
             'comprimir': self.comprimir_pdf_var.get(),
-            'automatico': self.impressao_auto_var.get(),
+            'automatico': automatico,
             'uma_copia': self.enviar_uma_copia_var.get(),
             'identificar_envio': self.identificar_envio_var.get(),
             'impressora': self.impressora_var.get(),
-            'ip': self.equipamento_execucao['ip'],
+            'ip': self.equipamento_execucao.get('ip', ''),
         }
         self.cancelamento.clear()
         self._progresso_miolo = None
@@ -4044,9 +4078,9 @@ class MioloTab(ttk.Frame):
             self.status_var.set("Cancelando… aguardando as operações em andamento")
             self.log("Cancelamento solicitado. Aguardando as operações em andamento.")
 
-    def enviar_por_lpr(self, caminho_arquivo, ip, formato, job_name, copia_numero, total_copias):
+    def enviar_por_lpr(self, caminho_arquivo, ip, formato, job_name, copia_numero, total_copias, *, direto=False):
         return gprint_enviar_pdf_lpr(
-            self.log, caminho_arquivo, ip, formato, job_name, copia_numero, total_copias)
+            self.log, caminho_arquivo, ip, formato, job_name, copia_numero, total_copias, direto=direto)
 
     @staticmethod
     def _gerar_resumo_final_miolo(dados):
@@ -4087,7 +4121,7 @@ class MioloTab(ttk.Frame):
             f"Cópias salvas: {d['salvos']} | Falhas ao salvar: {d['erros_salvar']}",
             'Aceite pelo LPR não confirma a impressão física.',
             '-' * 56,
-            f"Pasta dos PDFs montados: {d['pasta']}",
+            f"Pasta de pendências LPR: {d['pasta'] if d['pendencias_lpr'] else 'Sem pendências'}",
         ]
         if d['pastas_salvas']:
             linhas.append('Pastas das cópias salvas:')
@@ -4134,12 +4168,11 @@ class MioloTab(ttk.Frame):
         inicio_execucao = datetime.now()
         inicio_cronometro = time.monotonic()
         output_dir = DPRINT_PASTA_PDFS_MIOLO
-        os.makedirs(output_dir, exist_ok=True)
         # Cada execução fica em uma pasta independente (evita sobrescrever
         # PDFs de outra pilha/execução e mantém a raiz organizada).
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        pasta_lote = os.path.join(output_dir, f"MIOLO_{timestamp}_{uuid.uuid4().hex[:6]}")
-        os.makedirs(pasta_lote, exist_ok=False)
+        id_execucao = uuid.uuid4().hex[:6]
+        pasta_lote = os.path.join(output_dir, f"MIOLO_{timestamp}_{id_execucao}")
         # Congela o parâmetro no começo do lote: mudar a configuração durante
         # a execução não produz PDFs com sangrias diferentes na mesma pilha.
         sangria_mm = opcoes['sangria']
@@ -4160,6 +4193,8 @@ class MioloTab(ttk.Frame):
         filas_processadas = set()
         modos_processados = {}
         envio_automatico = opcoes['automatico']
+        guardar_pdf = not envio_automatico
+        preservar_temporarios = False
         somente_uma_copia = opcoes['uma_copia']
         impressora_selecionada = opcoes['impressora']
         ip_extraido = opcoes['ip']
@@ -4181,7 +4216,8 @@ class MioloTab(ttk.Frame):
         self.log(f"📄 Pilha (arquivo TXT): {pilha}", "INFO")
         self.log(f"📠 Impressora: {impressora_selecionada}", "INFO")
         self.log(f"📠 IP: {ip_extraido}", "INFO")
-        self.log(f"📁 Pasta de saída: {pasta_lote}", "INFO")
+        self.log(f"📁 Pasta de saída: {output_dir}" if guardar_pdf else
+                 "Envio direto do temporário. Apenas pendências serão guardadas.", "INFO")
         self.log(f"{'='*50}", "INFO")
 
         varios_txt = len(self.arquivos_txt) > 1
@@ -4243,38 +4279,27 @@ class MioloTab(ttk.Frame):
                     retomada = i + 1
                     # Isola as saídas de TXT diferentes, mesmo com NOMEFIC iguais.
                     pasta_saida_txt = os.path.join(pasta_lote, f"TXT_{numero_txt:02d}") if varios_txt else pasta_lote
-                    os.makedirs(pasta_saida_txt, exist_ok=True)
-                    pasta_salvos = os.path.join(pasta_saida_txt, "COPIAS_SALVAS")
-                    output_path = os.path.join(pasta_saida_txt, f"{p['NOMEFIC']}.pdf")
-                    if os.path.exists(output_path):
-                        # Mantém o PDF de cada linha disponível para eventual reenvio.
-                        saida_linha = os.path.join(pasta_saida_txt, f"L{p['LINHA']}_{uuid.uuid4().hex[:6]}")
-                        os.makedirs(saida_linha)
-                        output_path = os.path.join(saida_linha, os.path.basename(output_path))
-                        pasta_salvos = os.path.join(saida_linha, "COPIAS_SALVAS")
-                    shutil.move(montado, output_path)
-                    shutil.rmtree(os.path.dirname(montado), ignore_errors=True)
+                    nome_pdf = f"{p['NOMEFIC']}.pdf"
+                    destino_pdf = os.path.join(pasta_saida_txt, nome_pdf)
+                    if os.path.exists(destino_pdf):
+                        pasta_saida_txt = os.path.join(pasta_saida_txt, f"L{p['LINHA']}_{uuid.uuid4().hex[:6]}")
+                        destino_pdf = os.path.join(pasta_saida_txt, nome_pdf)
+
+                    output_path = montado
+                    pdf_guardado = None
                     montados_count += 1
                     etapa_atual = 'Finalização/envio'
-                    self.log(f"✅ PDF gerado: {os.path.basename(output_path)}", "SUCESSO")
+                    self.log(f"✅ PDF gerado: {nome_pdf}", "SUCESSO")
                 
                     # Quantidade de envios conforme o modo de montagem
                     job_unico_por_montagem = (
                         p["MODO"] == "dois_na_folha"
                         or (p["MODO"] == "um_na_folha_atexco" and p["QTD"] >= 10)
                     )
-                    if job_unico_por_montagem:
-                        qtd_envios = 1
-                        self.log(f"🔢 Modo 1 envio/: {p['QTD']} exemplares -> 1 envio", "INFO")
-                    else:
-                        qtd_envios = p["QTD"]
-                        self.log(f"🔢 Modo {p['MODO']}: {p['QTD']} exemplares -> {qtd_envios} envios", "INFO")
+                    qtd_envios = 1 if job_unico_por_montagem or somente_uma_copia else p["QTD"]
+                    acao = 'envio(s)' if envio_automatico else 'PDF(s) para salvar'
+                    self.log(f"🔢 Modo {p['MODO']}: {p['QTD']} exemplares → {qtd_envios} {acao}", "INFO")
 
-                    # Forçar apenas uma cópia caso a opção esteja marcada
-                    if somente_uma_copia:
-                        self.log("📌 Opção 'Enviar apenas uma cópia' ativada. Enviando 1 cópia.", "INFO")
-                        qtd_envios = 1
-                    
                     formato_base = p["FORMATO"]
                
 
@@ -4294,7 +4319,7 @@ class MioloTab(ttk.Frame):
                         'lote': lote,
                         'cliente': cliente_envio,
                         'pilha': pilha,
-                        'arquivo': os.path.basename(output_path),
+                        'arquivo': nome_pdf,
                         'maquina': impressora_selecionada,
                         'ip': ip_extraido,
                         'formato': p['FORMATO'],
@@ -4310,7 +4335,43 @@ class MioloTab(ttk.Frame):
                         'envio_ok': 0
                     }
                     self.registrar_log_sqlite(dados_montagem)
-                
+                    if guardar_pdf:
+                        pasta = gprint_pasta_saida_txt_miolo(output_dir, p, id_execucao)
+                        pasta_io = Path('\\\\?\\' + str(pasta.absolute())) if os.name == 'nt' else pasta
+                        base = gprint_nome_saida_miolo(p['NOMEFIC'], f"L{p['LINHA']}", 130)
+                        for numero in range(1, qtd_envios + 1):
+                            sufixo = f"_c{numero}" if qtd_envios > 1 else ""
+                            destino = pasta / f"{base}{sufixo}.pdf"
+                            try:
+                                pasta_io.mkdir(parents=True, exist_ok=True)
+                                while True:
+                                    try:
+                                        arquivo = (pasta_io / destino.name).open('xb')
+                                        break
+                                    except FileExistsError:
+                                        destino = pasta / f"{base}{sufixo}_{uuid.uuid4().hex[:6]}.pdf"
+                                try:
+                                    with arquivo, open(montado, 'rb') as origem:
+                                        shutil.copyfileobj(origem, arquivo, length=1024 * 1024)
+                                except OSError:
+                                    (pasta_io / destino.name).unlink(missing_ok=True)
+                                    raise
+                            except OSError as erro:
+                                salvos_erro_count += 1
+                                falhas_resumo.append(f"{destino.name} | salvar PDF: {erro}")
+                                self.log(f"Erro ao salvar {destino}: {erro}", "ERRO")
+                                continue
+                            salvos_count += 1
+                            pastas_salvas.add(str(pasta))
+                            self.log(f"PDF salvo: {destino}", "SUCESSO")
+                            self.registrar_log_sqlite(dict(
+                                dados_montagem, arquivo=destino.name, status="Salvo",
+                                copia=f"{numero}/{qtd_envios}", montagem_ok=0,
+                            ))
+                        shutil.rmtree(os.path.dirname(montado), ignore_errors=True)
+                        success_count += 1
+                        continue
+
                     copias_a_conferir = 0
                     # Loop de envios (ou salvamentos)
 
@@ -4338,7 +4399,7 @@ class MioloTab(ttk.Frame):
                                 formato_base,
                                 job_name,
                                 copia_num,
-                                qtd_envios
+                                qtd_envios, direto=True
                             )
                             if sucesso:
                                 envio_count += 1
@@ -4354,37 +4415,12 @@ class MioloTab(ttk.Frame):
                                 falhas_resumo.append(
                                     f"TXT {numero_txt} | {p['ARQUIVO']} | envio {copia_num}/{qtd_envios}: {erro}")
                                 envio_ok_val = 0
-                        else:
-                            # MODO DESLIGADO: SALVA O PDF
-                            self.log(f"💾 Envio desligado. Salvando cópia {copia_num}/{qtd_envios} em {pasta_salvos}", "INFO")
-                            os.makedirs(pasta_salvos, exist_ok=True)
-                            nome_base_pdf = os.path.splitext(os.path.basename(output_path))[0]
-                            nome_copia = f"{nome_base_pdf}_c{copia_num}.pdf"
-                            destino = os.path.join(pasta_salvos, nome_copia)
-                            try:
-                                shutil.copy2(output_path, destino)
-                                self.log(f"✅ PDF salvo: {destino}", "SUCESSO")
-                                salvos_count += 1
-                                pastas_salvas.add(pasta_salvos)
-                                sucesso = True
-                                status = "Salvo"
-                                erro = ""
-                            except Exception as e:
-                                self.log(f"❌ Erro ao salvar: {e}", "ERRO")
-                                sucesso = False
-                                status = "Falha ao salvar"
-                                erro = str(e)
-                                salvos_erro_count += 1
-                                falhas_resumo.append(
-                                    f"TXT {numero_txt} | {p['ARQUIVO']} | cópia {copia_num}: {erro}")
-                            envio_ok_val = 0   # salvar não conta como envio real
-
                         # ===== REGISTRO DE ENVIO/SALVAMENTO =====
                         dados_log = {
                             'lote': lote,
                             'pilha': pilha,
                             'cliente': cliente_envio,
-                            'arquivo': os.path.basename(output_path),
+                            'arquivo': nome_pdf,
                             'maquina': impressora_selecionada,
                             'ip': ip_extraido,
                             'formato': p['FORMATO'],
@@ -4402,9 +4438,17 @@ class MioloTab(ttk.Frame):
                             'envio_ok': envio_ok_val
                         }
                         self.registrar_log_sqlite(dados_log)
-                        if envio_automatico and not sucesso:
+                        if not sucesso:
+                            if pdf_guardado is None:
+                                try:
+                                    os.makedirs(pasta_saida_txt, exist_ok=True)
+                                    shutil.copy2(output_path, destino_pdf)
+                                    pdf_guardado = destino_pdf
+                                except OSError as erro:
+                                    preservar_temporarios = True
+                                    self.log(f"PDF de pendência mantido no temporário: {output_path} ({erro})", "ERRO")
                             pendencias_lpr.append({
-                                'processo': p, 'pdf': output_path, 'job': job_name,
+                                'processo': p, 'pdf': pdf_guardado or output_path, 'job': job_name,
                                 'copia': copia_num, 'total_envios': qtd_envios,
                                 'job_unico': job_unico_por_montagem, 'log': dados_log,
                                 'situacao': 'conferir' if timeout_lpr else 'reenviar',
@@ -4426,10 +4470,11 @@ class MioloTab(ttk.Frame):
                             break
                         # Mantém a pausa entre envios mesmo ao terminar uma linha cancelada.
                         if envio_automatico:
-                            time.sleep(1.5)
-                        else:
-                            self.cancelamento.wait(1.5)
+                            if copia_num < qtd_envios:
+                                time.sleep(1.5)
 
+                    if not any(item['pdf'] == montado for item in pendencias_lpr):
+                        shutil.rmtree(os.path.dirname(montado), ignore_errors=True)
                     success_count += 1
                
                 except Exception as e:
@@ -4466,8 +4511,9 @@ class MioloTab(ttk.Frame):
                 executor.shutdown(wait=True, cancel_futures=True)
             # Só remove os insumos temporários desta execução; preserva os PDFs gerados.
             try:
-                shutil.rmtree(sessao_temp)
-                self.log("🧹 Temporários do miolo removidos", "INFO")
+                if not preservar_temporarios:
+                    shutil.rmtree(sessao_temp)
+                    self.log("🧹 Temporários do miolo removidos", "INFO")
             except OSError as erro_limpeza:
                 self.log(f"⚠️ Não foi possível remover temporários: {erro_limpeza}", "INFO")
 
@@ -7265,11 +7311,10 @@ def carregar_configuracoes():
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, 'r') as f:
                 dados = json.load(f)
-                montagens = dados.get('montagens_simultaneas_miolo', 1)
                 envios = dados.get('envios_lpr_simultaneos', 0)
                 if type(envios) is not int or envios < 0:
                     envios = 0
-                return dict(DEFAULT_CONFIG, montagens_simultaneas_miolo=montagens, envios_lpr_simultaneos=envios)
+                return dict(DEFAULT_CONFIG, envios_lpr_simultaneos=envios)
     except (ValueError, OSError, AttributeError) as erro:
         logging.warning('Não foi possível carregar a configuração da estação: %s', erro)
     return DEFAULT_CONFIG.copy()
